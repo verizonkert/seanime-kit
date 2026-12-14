@@ -160,4 +160,63 @@ class SeanimeKitTest {
         assertEquals("manga-provider", filtered[0].type)
         assertEquals("fr", filtered[0].lang)
     }
+
+    @Test
+    fun `runtime transpiles and executes TypeScript provider like cubari`() = runBlocking {
+        val tsProvider = """
+            /// <reference path="../manga-provider.d.ts" />
+            interface QueryOptions {
+                query: string;
+                year?: number;
+            }
+            type SearchResult = {
+                id: string;
+                title: string;
+                image?: string;
+            };
+
+            let globalRsCache: any[] | null = null;
+
+            class Provider {
+                private apiBase: string = "https://cubari.moe";
+
+                getSettings(): { supportsMultiLanguage: boolean } {
+                    return { supportsMultiLanguage: false };
+                }
+
+                async search(opts: QueryOptions): Promise<SearchResult[]> {
+                    const cache = new Map<string, any[]>();
+                    globalRsCache = cache.size === 0 ? [{ id: "cubari-1", title: opts.query, image: "https://img/1.jpg" }] : [];
+                    const list = (globalRsCache as SearchResult[]);
+                    return list.map((item: SearchResult, idx?: number) => ({
+                        id: item.id,
+                        title: item.title + (idx === 0 ? "" : " #"),
+                        image: item.image
+                    }));
+                }
+
+                async findChapters(id: string): Promise<any[]> {
+                    return [{ id: id + "/1", url: this.apiBase + "/" + id, title: "Ch 1", chapter: "1", index: 0 }];
+                }
+
+                async findChapterPages(id: string): Promise<any[]> {
+                    return [{ url: "https://cubari.moe/p/1.png", index: 0, headers: { "Referer": "https://cubari.moe/" } }];
+                }
+            }
+        """.trimIndent()
+
+        val runtime = SeanimeJsRuntime(tsProvider, isTypeScript = true)
+        val results = runtime.search("Cubari Test")
+        assertEquals(1, results.size)
+        assertEquals("cubari-1", results[0].id)
+        assertEquals("Cubari Test", results[0].title)
+
+        val chapters = runtime.findChapters("cubari-1")
+        assertEquals(1, chapters.size)
+        assertEquals("Ch 1", chapters[0].title)
+
+        val pages = runtime.findChapterPages("cubari-1/1")
+        assertEquals(1, pages.size)
+        assertEquals("https://cubari.moe/p/1.png", pages[0].url)
+    }
 }

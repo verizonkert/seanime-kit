@@ -109,7 +109,8 @@ class SeanimeKitManager(
 
     fun getOrLoadSource(installed: InstalledSeanimeExtension): SeanimeSource {
         return sourceCache.getOrPut(installed.manifest.id) {
-            val runtime = SeanimeJsRuntime(installed.scriptContent)
+            val isTs = installed.manifest.scriptLanguage.equals("typescript", ignoreCase = true)
+            val runtime = SeanimeJsRuntime(installed.scriptContent, isTypeScript = isTs)
             SeanimeSource(installed.manifest, runtime)
         }
     }

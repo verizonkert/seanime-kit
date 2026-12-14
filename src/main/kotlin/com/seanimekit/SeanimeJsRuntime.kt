@@ -29,8 +29,16 @@ import java.util.concurrent.TimeUnit
  */
 class SeanimeJsRuntime(
     private val scriptContent: String,
-    private val httpClient: OkHttpClient = defaultHttpClient
+    private val httpClient: OkHttpClient = defaultHttpClient,
+    private val isTypeScript: Boolean = false
 ) {
+    private val executableJs: String by lazy {
+        if (isTypeScript || looksLikeTypeScript(scriptContent)) {
+            TypeScriptStripper.strip(scriptContent)
+        } else {
+            scriptContent
+        }
+    }
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -90,7 +98,7 @@ class SeanimeJsRuntime(
                 )
             }
             evaluate<Any?>(HOST_SHIM_JS, asModule = false)
-            evaluate<Any?>(scriptContent, asModule = false)
+            evaluate<Any?>(executableJs, asModule = false)
             evaluate<Any?>(
                 """
                 (async () => {
@@ -196,6 +204,12 @@ class SeanimeJsRuntime(
     }
 
     companion object {
+        private fun looksLikeTypeScript(src: String): Boolean {
+            return Regex("""\b(let|const|var)\s+\w+\s*:\s*[A-Za-z_{\[(]""").containsMatchIn(src) ||
+                Regex("""\b(interface|type)\s+\w+\s*[={<]""").containsMatchIn(src) ||
+                Regex("""\)\s*:\s*Promise\s*<""").containsMatchIn(src)
+        }
+
         private const val DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 

@@ -13,7 +13,8 @@ data class SeanimeManifest(
     val lang: String = "all",
     val icon: String? = null,
     val isNsfw: Boolean = false,
-    val baseUrl: String = ""
+    val baseUrl: String = "",
+    val scriptLanguage: String = "javascript"
 )
 
 /**
@@ -129,6 +130,7 @@ data class SeanimeRemoteExtension(
         version = version,
         lang = lang,
         icon = iconUrl,
-        isNsfw = isNsfw
+        isNsfw = isNsfw,
+        scriptLanguage = scriptLanguage
     )
 }
