@@ -196,7 +196,14 @@ class SeanimeKitTest {
                 }
 
                 async findChapters(id: string): Promise<any[]> {
-                    return [{ id: id + "/1", url: this.apiBase + "/" + id, title: "Ch 1", chapter: "1", index: 0 }];
+                    const chap = { url: "https://cubari.moe/read/test/1" };
+                    return [{
+                        id: id + "/1",
+                        url: chap.url ? chap.url.replace("https://cubari.moe", "") : "",
+                        title: "Ch 1",
+                        chapter: "1",
+                        index: 0
+                    }];
                 }
 
                 async findChapterPages(id: string): Promise<any[]> {

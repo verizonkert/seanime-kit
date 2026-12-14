@@ -112,18 +112,20 @@ object TypeScriptStripper {
 
             // 6. Strip `: Type` annotations (variables, parameters, return types)
             if (tok.kind == Kind.PUNCT && tok.text == ":") {
-                var prevIdx = prevSignificant(i - 1)
-                if (prevIdx >= 0 && tokens[prevIdx].text == "?") {
-                    // Optional parameter/property `name?: Type` — step back to `name`
-                    prevIdx = prevSignificant(prevIdx - 1)
-                }
-                if (prevIdx >= 0) {
-                    val prevTok = tokens[prevIdx]
-                    val isReturnType = prevTok.text == ")"
-                    val isVarOrParamType = prevTok.kind == Kind.IDENT && isVarOrParamContext(tokens, prevIdx)
-                    if (isReturnType || isVarOrParamType) {
-                        i = skipTypeExpression(tokens, i + 1, stopOnAssign = true)
-                        continue
+                if (!hasUnclosedTernaryQuestion(tokens, i)) {
+                    var prevIdx = prevSignificant(i - 1)
+                    if (prevIdx >= 0 && tokens[prevIdx].text == "?") {
+                        // Optional parameter/property `name?: Type` — step back to `name`
+                        prevIdx = prevSignificant(prevIdx - 1)
+                    }
+                    if (prevIdx >= 0) {
+                        val prevTok = tokens[prevIdx]
+                        val isReturnType = prevTok.text == ")" && isReturnTypeContext(tokens, prevIdx, i)
+                        val isVarOrParamType = prevTok.kind == Kind.IDENT && isVarOrParamContext(tokens, prevIdx)
+                        if (isReturnType || isVarOrParamType) {
+                            i = skipTypeExpression(tokens, i + 1, stopOnAssign = true)
+                            continue
+                        }
                     }
                 }
             }
@@ -153,6 +155,48 @@ object TypeScriptStripper {
         }
 
         return out.toString()
+    }
+
+    private fun hasUnclosedTernaryQuestion(tokens: List<Token>, colonIdx: Int): Boolean {
+        var paren = 0
+        var brace = 0
+        var bracket = 0
+        var scan = colonIdx - 1
+        while (scan >= 0) {
+            val t = tokens[scan]
+            when (t.text) {
+                ")" -> paren++
+                "(" -> if (paren > 0) paren-- else return false
+                "}" -> brace++
+                "{" -> if (brace > 0) brace-- else return false
+                "]" -> bracket++
+                "[" -> if (bracket > 0) bracket-- else return false
+                ";" -> if (paren == 0 && brace == 0 && bracket == 0) return false
+                "?" -> if (paren == 0 && brace == 0 && bracket == 0) {
+                    // Ignore optional param/prop `name?:` (not ternary)
+                    val nextSig = (scan + 1 until colonIdx).firstOrNull {
+                        tokens[it].kind != Kind.WS && tokens[it].kind != Kind.COMMENT
+                    }
+                    if (nextSig != null) return true
+                }
+            }
+            scan--
+        }
+        return false
+    }
+
+    private fun isReturnTypeContext(tokens: List<Token>, closeParenIdx: Int, colonIdx: Int): Boolean {
+        // A `): Type` return type must be followed by `{` (function/method body) or `=>` (arrow function)
+        val afterType = skipTypeExpression(tokens, colonIdx + 1, stopOnAssign = true)
+        var next = afterType
+        while (next < tokens.size && (tokens[next].kind == Kind.WS || tokens[next].kind == Kind.COMMENT)) {
+            next++
+        }
+        if (next >= tokens.size) return false
+        val t = tokens[next].text
+        if (t == "{") return true
+        if (t == "=" && next + 1 < tokens.size && tokens[next + 1].text == ">") return true
+        return false
     }
 
     private fun isVarOrParamContext(tokens: List<Token>, identIdx: Int): Boolean {
