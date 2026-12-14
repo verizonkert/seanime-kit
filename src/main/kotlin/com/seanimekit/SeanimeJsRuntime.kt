@@ -106,7 +106,7 @@ class SeanimeJsRuntime(
                         const __provider = new Provider();
                         __tarina_resolve(String($expression));
                     } catch (e) {
-                        __tarina_reject(e && e.stack ? e.stack : String(e));
+                        __tarina_reject(e ? ((e.message || String(e)) + "\n" + (e.stack || "")) : "Unknown JS error");
                     }
                 })()
                 """.trimIndent(),
@@ -227,6 +227,14 @@ class SeanimeJsRuntime(
                 warn: (...args) => __tarina_log("WARN", args.map(String).join(" ")),
                 error: (...args) => __tarina_log("ERROR", args.map(String).join(" "))
             };
+
+            function ${'$'}getUserPreference(key) {
+                return undefined;
+            }
+
+            function ${'$'}storeUserPreference(key, value) {
+                // no-op default
+            }
 
             async function fetch(url, init) {
                 const raw = await __tarina_fetch(String(url), init ? JSON.stringify(init) : null);

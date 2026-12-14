@@ -110,6 +110,20 @@ object TypeScriptStripper {
                 }
             }
 
+            // 5b. Strip TypeScript non-null assertion `expr!` (after IDENT, `)`, `]`, and not `!=`)
+            if (tok.kind == Kind.PUNCT && tok.text == "!") {
+                val prevIdx = prevSignificant(i - 1)
+                val nextTok = tokens.getOrNull(i + 1)
+                val isNotEquals = nextTok?.text == "="
+                val prevIsExprEnd = prevIdx >= 0 && (
+                    tokens[prevIdx].kind == Kind.IDENT || tokens[prevIdx].text in setOf(")", "]")
+                    ) && tokens[prevIdx].text !in setOf("return", "throw", "typeof", "void", "delete", "await", "yield", "case", "in", "of", "else")
+                if (!isNotEquals && prevIsExprEnd) {
+                    i++
+                    continue
+                }
+            }
+
             // 6. Strip `: Type` annotations (variables, parameters, return types)
             if (tok.kind == Kind.PUNCT && tok.text == ":") {
                 if (!hasUnclosedTernaryQuestion(tokens, i)) {
@@ -209,26 +223,18 @@ object TypeScriptStripper {
         if (before.text in setOf("let", "const", "var", "private", "public", "protected", "readonly")) return true
         if (before.text == "(") return true
         if (before.text == ",") {
-            // Only treat `,` as a parameter separator if the nearest unclosed opener is `(`, not `{` or `[`
-            var paren = 0
-            var brace = 0
-            var bracket = 0
-            var scan = idx - 1
-            while (scan >= 0) {
-                when (tokens[scan].text) {
-                    ")" -> paren++
-                    "(" -> if (paren > 0) paren-- else return true
-                    "}" -> brace++
-                    "{" -> if (brace > 0) brace-- else return false
-                    "]" -> bracket++
-                    "[" -> if (bracket > 0) bracket-- else return false
-                }
-                scan--
-            }
-            return false
+            return isInsideParenList(tokens, idx - 1)
         }
         if (before.kind == Kind.NEWLINE || before.text == ";") {
-            // Class field like `cache: Map<string, any>;` (not an object literal `{ key: val }`)
+            // Look past newlines/whitespace to see what actually precedes this line
+            var realPrev = idx
+            while (realPrev >= 0 && (tokens[realPrev].kind == Kind.NEWLINE || tokens[realPrev].kind == Kind.WS || tokens[realPrev].kind == Kind.COMMENT)) {
+                realPrev--
+            }
+            if (realPrev >= 0 && tokens[realPrev].text == ",") {
+                return isInsideParenList(tokens, realPrev - 1)
+            }
+            // Class field like `cache: Map<string, any>;` (must have standalone `=` or `;` before `,` or `}`)
             var scan = identIdx + 1
             var angle = 0
             var paren = 0
@@ -242,12 +248,36 @@ object TypeScriptStripper {
                     ")" -> if (paren > 0) paren-- else return false
                     "{" -> brace++
                     "}" -> if (brace > 0) brace-- else return false
-                    "=" -> if (angle == 0 && paren == 0 && brace == 0) return true
+                    "=" -> if (angle == 0 && paren == 0 && brace == 0) {
+                        val prevCh = tokens.getOrNull(scan - 1)?.text
+                        val nextCh = tokens.getOrNull(scan + 1)?.text
+                        val isStandaloneAssign = prevCh !in setOf("=", "!", "<", ">") && nextCh !in setOf("=", ">")
+                        if (isStandaloneAssign) return true
+                    }
                     ";" -> if (angle == 0 && paren == 0 && brace == 0) return true
                     "," -> if (angle == 0 && paren == 0 && brace == 0) return false
                 }
                 scan++
             }
+        }
+        return false
+    }
+
+    private fun isInsideParenList(tokens: List<Token>, fromIdx: Int): Boolean {
+        var paren = 0
+        var brace = 0
+        var bracket = 0
+        var scan = fromIdx
+        while (scan >= 0) {
+            when (tokens[scan].text) {
+                ")" -> paren++
+                "(" -> if (paren > 0) paren-- else return true
+                "}" -> brace++
+                "{" -> if (brace > 0) brace-- else return false
+                "]" -> bracket++
+                "[" -> if (bracket > 0) bracket-- else return false
+            }
+            scan--
         }
         return false
     }
@@ -395,7 +425,7 @@ object TypeScriptStripper {
     }
 
     private enum class Kind {
-        IDENT, NUMBER, STRING, COMMENT, WS, NEWLINE, PUNCT
+        IDENT, NUMBER, STRING, REGEX, COMMENT, WS, NEWLINE, PUNCT
     }
 
     private data class Token(val kind: Kind, val text: String)
@@ -428,6 +458,31 @@ object TypeScriptStripper {
                     while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) i++
                     i = (i + 2).coerceAtMost(n)
                     list.add(Token(Kind.COMMENT, src.substring(start, i)))
+                }
+                c == '/' && isRegexStart(list) -> {
+                    val start = i
+                    i++
+                    var inClass = false
+                    while (i < n) {
+                        val ch = src[i]
+                        if (ch == '\\') {
+                            i += 2
+                            continue
+                        }
+                        if (ch == '[') {
+                            inClass = true
+                        } else if (ch == ']' && inClass) {
+                            inClass = false
+                        } else if (ch == '/' && !inClass) {
+                            i++
+                            break
+                        } else if (ch == '\n') {
+                            break
+                        }
+                        i++
+                    }
+                    while (i < n && src[i].isLetter()) i++
+                    list.add(Token(Kind.REGEX, src.substring(start, i)))
                 }
                 c == '"' || c == '\'' || c == '`' -> {
                     val quote = c
@@ -464,5 +519,25 @@ object TypeScriptStripper {
             }
         }
         return list
+    }
+
+    private fun isRegexStart(tokens: List<Token>): Boolean {
+        var idx = tokens.size - 1
+        while (idx >= 0 && (tokens[idx].kind == Kind.WS || tokens[idx].kind == Kind.COMMENT)) {
+            idx--
+        }
+        if (idx < 0) return true
+        val prev = tokens[idx]
+        if (prev.kind == Kind.NEWLINE) return true
+        if (prev.kind == Kind.PUNCT) {
+            return prev.text !in setOf(")", "]", "}")
+        }
+        if (prev.kind == Kind.IDENT) {
+            return prev.text in setOf(
+                "return", "throw", "case", "in", "of", "typeof", "void",
+                "delete", "await", "yield", "else", "do", "new"
+            )
+        }
+        return false
     }
 }
