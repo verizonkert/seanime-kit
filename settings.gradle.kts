@@ -1,5 +1,6 @@
 pluginManagement {
     repositories {
+        google()
         mavenCentral()
         gradlePluginPortal()
     }
@@ -15,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "seanime-kit"
 include(":sample")
+include(":android-sample")

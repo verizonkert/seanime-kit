@@ -73,6 +73,7 @@ object TypeScriptStripper {
             }
 
             // 3. Strip class member visibility/readonly modifiers: `private`, `public`, `protected`, `readonly`
+            // (keep `static` as it is valid JS)
             if (tok.kind == Kind.IDENT && tok.text in setOf("private", "public", "protected", "readonly")) {
                 val nextIdx = peekSignificant(i + 1)
                 if (nextIdx < tokens.size && tokens[nextIdx].kind == Kind.IDENT) {
@@ -135,7 +136,8 @@ object TypeScriptStripper {
                     if (prevIdx >= 0) {
                         val prevTok = tokens[prevIdx]
                         val isReturnType = prevTok.text == ")" && isReturnTypeContext(tokens, prevIdx, i)
-                        val isVarOrParamType = prevTok.kind == Kind.IDENT && isVarOrParamContext(tokens, prevIdx)
+                        val isVarOrParamType = (prevTok.kind == Kind.IDENT && isVarOrParamContext(tokens, prevIdx)) ||
+                            (prevTok.text in setOf("}", "]") && isDestructuredVarOrParamContext(tokens, prevIdx))
                         if (isReturnType || isVarOrParamType) {
                             i = skipTypeExpression(tokens, i + 1, stopOnAssign = true)
                             continue
@@ -151,7 +153,7 @@ object TypeScriptStripper {
                 val looksLikeGeneric = prevIdx >= 0 &&
                     (tokens[prevIdx].kind == Kind.IDENT || tokens[prevIdx].text == ")") &&
                     nextIdx < tokens.size &&
-                    tokens[nextIdx].kind == Kind.IDENT
+                    (tokens[nextIdx].kind == Kind.IDENT || tokens[nextIdx].text in setOf("{", "(", "["))
                 if (looksLikeGeneric) {
                     val endGeneric = findMatchingAngle(tokens, i)
                     if (endGeneric != -1) {
@@ -175,6 +177,7 @@ object TypeScriptStripper {
         var paren = 0
         var brace = 0
         var bracket = 0
+        var closedTernaries = 0
         var scan = colonIdx - 1
         while (scan >= 0) {
             val t = tokens[scan]
@@ -186,16 +189,77 @@ object TypeScriptStripper {
                 "]" -> bracket++
                 "[" -> if (bracket > 0) bracket-- else return false
                 ";" -> if (paren == 0 && brace == 0 && bracket == 0) return false
+                ":" -> if (paren == 0 && brace == 0 && bracket == 0) {
+                    closedTernaries++
+                }
                 "?" -> if (paren == 0 && brace == 0 && bracket == 0) {
-                    // Ignore optional param/prop `name?:` (not ternary)
                     val nextSig = (scan + 1 until colonIdx).firstOrNull {
                         tokens[it].kind != Kind.WS && tokens[it].kind != Kind.COMMENT
                     }
-                    if (nextSig != null) return true
+                    if (nextSig != null) {
+                        if (closedTernaries > 0) closedTernaries-- else return true
+                    }
                 }
+            }
+            if (paren == 0 && brace == 0 && bracket == 0 &&
+                t.kind == Kind.IDENT && t.text in setOf("let", "const", "var", "return")
+            ) {
+                return false
             }
             scan--
         }
+        return false
+    }
+
+    private fun isInsideVarDeclaration(tokens: List<Token>, fromIdx: Int): Boolean {
+        var paren = 0
+        var brace = 0
+        var bracket = 0
+        var scan = fromIdx
+        while (scan >= 0) {
+            val t = tokens[scan]
+            when (t.text) {
+                ")" -> paren++
+                "(" -> if (paren > 0) paren-- else return false
+                "}" -> brace++
+                "{" -> if (brace > 0) brace-- else return false
+                "]" -> bracket++
+                "[" -> if (bracket > 0) bracket-- else return false
+                ";" -> if (paren == 0 && brace == 0 && bracket == 0) return false
+            }
+            if (paren == 0 && brace == 0 && bracket == 0) {
+                if (t.kind == Kind.NEWLINE) return false
+                if (t.kind == Kind.IDENT && t.text in setOf("let", "const", "var")) return true
+            }
+            scan--
+        }
+        return false
+    }
+
+    private fun isDestructuredVarOrParamContext(tokens: List<Token>, closeIdx: Int): Boolean {
+        val openChar = if (tokens[closeIdx].text == "}") "{" else "["
+        val closeChar = tokens[closeIdx].text
+        var depth = 0
+        var openIdx = closeIdx
+        while (openIdx >= 0) {
+            when (tokens[openIdx].text) {
+                closeChar -> depth++
+                openChar -> {
+                    depth--
+                    if (depth == 0) break
+                }
+            }
+            openIdx--
+        }
+        if (openIdx <= 0) return false
+        var prev = openIdx - 1
+        while (prev >= 0 && (tokens[prev].kind == Kind.WS || tokens[prev].kind == Kind.COMMENT)) {
+            prev--
+        }
+        if (prev < 0) return false
+        val before = tokens[prev]
+        if (before.text in setOf("let", "const", "var", "(")) return true
+        if (before.text == ",") return isInsideParenList(tokens, prev - 1)
         return false
     }
 
@@ -220,16 +284,19 @@ object TypeScriptStripper {
         }
         if (idx < 0) return false
         val before = tokens[idx]
-        if (before.text in setOf("let", "const", "var", "private", "public", "protected", "readonly")) return true
+        if (before.text in setOf("let", "const", "var", "private", "public", "protected", "readonly", "static")) return true
         if (before.text == "(") return true
         if (before.text == ",") {
-            return isInsideParenList(tokens, idx - 1)
+            return isInsideParenList(tokens, idx - 1) || isInsideVarDeclaration(tokens, idx - 1)
         }
         if (before.kind == Kind.NEWLINE || before.text == ";") {
             // Look past newlines/whitespace to see what actually precedes this line
             var realPrev = idx
             while (realPrev >= 0 && (tokens[realPrev].kind == Kind.NEWLINE || tokens[realPrev].kind == Kind.WS || tokens[realPrev].kind == Kind.COMMENT)) {
                 realPrev--
+            }
+            if (realPrev >= 0 && tokens[realPrev].text == "(") {
+                return true
             }
             if (realPrev >= 0 && tokens[realPrev].text == ",") {
                 return isInsideParenList(tokens, realPrev - 1)
@@ -346,14 +413,19 @@ object TypeScriptStripper {
 
     private fun findMatchingAngle(tokens: List<Token>, start: Int): Int {
         var depth = 0
+        var brace = 0
         var i = start
         while (i < tokens.size) {
             val tok = tokens[i]
-            if (tok.kind == Kind.NEWLINE || tok.text == ";") return -1
-            if (tok.text == "<") depth++
-            else if (tok.text == ">") {
-                depth--
-                if (depth == 0) return i
+            if ((tok.kind == Kind.NEWLINE || tok.text == ";") && brace == 0) return -1
+            when (tok.text) {
+                "{" -> brace++
+                "}" -> if (brace > 0) brace--
+                "<" -> depth++
+                ">" -> {
+                    depth--
+                    if (depth == 0) return i
+                }
             }
             i++
         }
@@ -370,7 +442,7 @@ object TypeScriptStripper {
             val tok = tokens[i]
             if (tok.kind == Kind.PUNCT || tok.kind == Kind.NEWLINE) {
                 if (brace == 0 && paren == 0 && bracket == 0 && angle == 0) {
-                    if (tok.text in setOf(",", ")", "]", "}", ";", ".")) return i
+                    if (tok.text in setOf(",", ")", "]", "}", ";")) return i
                     if (stopOnAssign && tok.text == "=" && (i + 1 >= tokens.size || tokens[i + 1].text != ">")) {
                         return i
                     }
@@ -400,10 +472,14 @@ object TypeScriptStripper {
                     "<" -> angle++
                     ">" -> {
                         if (i > 0 && tokens[i - 1].text == "=") {
-                            // `=>` arrow in type or arrow function; if stopOnAssign and not inside parens/angles, check if arrow function body
-                            if (stopOnAssign && paren == 0 && angle == 0 && brace == 0 && bracket == 0) {
-                                // Could be `(x: number): string => x`
-                                // If we already saw a type token, `=>` starts the arrow function body!
+                            // `=>` arrow in type or arrow function
+                            // If the type started with `(`, `=>` is part of a function type `(c: number) => number`, not an arrow body
+                            var firstSig = start
+                            while (firstSig < tokens.size && (tokens[firstSig].kind == Kind.WS || tokens[firstSig].kind == Kind.COMMENT)) {
+                                firstSig++
+                            }
+                            val isFunctionType = firstSig < tokens.size && tokens[firstSig].text == "("
+                            if (!isFunctionType && stopOnAssign && paren == 0 && angle == 0 && brace == 0 && bracket == 0) {
                                 var hasTypeTok = false
                                 for (k in start until i - 1) {
                                     if (tokens[k].kind == Kind.IDENT) {

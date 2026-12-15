@@ -77,6 +77,77 @@ fun main(args: Array<String>) = runBlocking {
             }
         }
 
+        "test-all" -> {
+            val repoUrl = args.getOrNull(1) ?: DEFAULT_MARKETPLACE_URL
+            val query = args.getOrNull(2) ?: "Solo Leveling"
+            val extensions = SeanimeRepoParser.fetchMangaExtensions(repoUrl)
+            println("Testing ${extensions.size} manga-provider extensions with query=\"$query\"...\n")
+
+            var fullPass = 0
+            var searchOnly = 0
+            var emptySearch = 0
+            var failed = 0
+            val failures = mutableListOf<String>()
+
+            for ((idx, ext) in extensions.withIndex()) {
+                val prefix = "[${idx + 1}/${extensions.size}] ${ext.id} (${ext.lang}, ${ext.scriptLanguage})"
+                val outcome = runCatching {
+                    kotlinx.coroutines.withTimeout(20_000L) {
+                        val installed = manager.installFromRemote(ext)
+                        val source = manager.getOrLoadSource(installed)
+                        val results = source.search(query)
+                        if (results.isEmpty()) {
+                            "EMPTY_SEARCH"
+                        } else {
+                            val chaps = runCatching { source.getChapters(results.first().id) }.getOrNull()
+                            if (chaps.isNullOrEmpty()) {
+                                "SEARCH_OK(${results.size})_NO_CHAPS"
+                            } else {
+                                val pages = runCatching { source.getPages(chaps.first().id) }.getOrNull()
+                                if (pages.isNullOrEmpty()) {
+                                    "CHAPS_OK(${chaps.size})_NO_PAGES"
+                                } else {
+                                    "FULL_PASS(res=${results.size},ch=${chaps.size},pg=${pages.size})"
+                                }
+                            }
+                        }
+                    }
+                }
+
+                outcome.onSuccess { status ->
+                    when {
+                        status.startsWith("FULL_PASS") -> {
+                            fullPass++
+                            println("PASS  $prefix -> $status")
+                        }
+                        status == "EMPTY_SEARCH" -> {
+                            emptySearch++
+                            println("ZERO  $prefix -> 0 results for '$query' (no error)")
+                        }
+                        else -> {
+                            searchOnly++
+                            println("PART  $prefix -> $status")
+                        }
+                    }
+                }.onFailure { err ->
+                    failed++
+                    val msg = (err.message ?: err::class.simpleName ?: "error").lines().firstOrNull().orEmpty()
+                    println("FAIL  $prefix -> $msg")
+                    failures.add("${ext.id}: $msg")
+                }
+            }
+
+            println("\n=== SUMMARY (${extensions.size} extensions) ===")
+            println("  Full pass (search+chapters+pages): $fullPass")
+            println("  Partial (search or chapters only): $searchOnly")
+            println("  Ran cleanly, 0 results for query:  $emptySearch")
+            println("  Errors / Timeouts:                 $failed")
+            if (failures.isNotEmpty()) {
+                println("\nFailures:")
+                failures.forEach { println("  - $it") }
+            }
+        }
+
         "strip" -> {
             val target = args.getOrNull(1) ?: error("Usage: strip <extensionId>")
             val all = SeanimeRepoParser.fetchMangaExtensions(DEFAULT_MARKETPLACE_URL)

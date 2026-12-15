@@ -184,14 +184,17 @@ class SeanimeKitTest {
                     return { supportsMultiLanguage: false };
                 }
 
-                async search(opts: QueryOptions): Promise<SearchResult[]> {
+                async search({ query }: QueryOptions): Promise<SearchResult[]> {
                     const cache = new Map<string, any[]>();
-                    globalRsCache = cache.size === 0 ? [{ id: "cubari-1", title: opts.query, image: "https://img/1.jpg" }] : [];
+                    const hasYear = query.length > 0 ? 1 : 0
+                    const synonyms: string[] = hasYear === 1 ? [query] : []
+                    globalRsCache = cache.size === 0 ? [{ id: "cubari-1", title: query, image: "https://img/1.jpg" }] : [];
                     const list = (globalRsCache as SearchResult[]);
                     return list.map((item: SearchResult, idx?: number) => ({
                         id: item.id,
                         title: item.title + (idx === 0 ? "" : " #"),
-                        image: item.image
+                        image: item.image,
+                        synonyms
                     }));
                 }
 

@@ -35,7 +35,8 @@ data class SeanimeSearchResult(
     val title: String,
     val synonyms: List<String> = emptyList(),
     val year: Int? = null,
-    val image: String? = null
+    val image: String? = null,
+    val imageHeaders: Map<String, String> = emptyMap()
 )
 
 /**
