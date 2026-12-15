@@ -15,5 +15,5 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "seanime-kit"
-include(":sample")
-include(":android-sample")
+if (file("sample").exists()) include(":sample")
+if (file("android-sample").exists()) include(":android-sample")

@@ -17,9 +17,23 @@ class SeanimeSource(
     suspend fun getSettings(): SeanimeSettings = runtime.getSettings()
 
     suspend fun search(query: String, year: Int? = null): List<SeanimeSearchResult> {
-        val results = runtime.search(query, year)
+        val results = runtime.search(query, year).map { res ->
+            val resolvedImg = resolveImageUrl(res.image)
+            if (resolvedImg != res.image) res.copy(image = resolvedImg) else res
+        }
         results.forEach { searchCache[it.id] = it }
         return results
+    }
+
+    private fun resolveImageUrl(raw: String?): String? {
+        val url = raw?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        if (url.startsWith("http://") || url.startsWith("https://")) return url
+        if (url.startsWith("//")) return "https:$url"
+        val base = manifest.baseUrl.trim().trimEnd('/')
+        if (base.startsWith("http://") || base.startsWith("https://")) {
+            return "$base/${url.trimStart('/')}"
+        }
+        return url
     }
 
     /**

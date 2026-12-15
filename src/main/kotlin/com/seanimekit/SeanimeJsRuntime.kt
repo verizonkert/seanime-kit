@@ -513,6 +513,7 @@ class SeanimeJsRuntime(
                     text: () => items.map(e => e.text).join(" ").trim(),
                     html: () => items.length > 0 ? items[0].html : "",
                     attr: (name) => items.length > 0 ? (items[0].attrs[name] ?? undefined) : undefined,
+                    attrs: () => items.length > 0 ? items[0].attrs : {},
                     first: () => __wrapElements(items.length > 0 ? [items[0]] : []),
                     last: () => __wrapElements(items.length > 0 ? [items[items.length - 1]] : []),
                     eq: (idx) => __wrapElements(items[idx] ? [items[idx]] : []),
@@ -539,7 +540,8 @@ class SeanimeJsRuntime(
                     },
                     map: (cb) => {
                         const mapped = items.map((item, i) => cb(i, __wrapElements([item])));
-                        return { get: () => mapped };
+                        mapped.get = () => mapped;
+                        return mapped;
                     },
                     toArray: () => items.map(item => __wrapElements([item])),
                     [Symbol.iterator]: () => items.map(item => __wrapElements([item]))[Symbol.iterator]()

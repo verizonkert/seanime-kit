@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "com.github.verizonkert"
-version = "0.1.4"
+version = "0.1.5"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_17
@@ -50,6 +50,12 @@ publishing {
                     }
                 }
             }
+        }
+    }
+    repositories {
+        maven {
+            name = "mvnRepo"
+            url = uri(layout.buildDirectory.dir("mvn-repo"))
         }
     }
 }

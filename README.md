@@ -11,20 +11,20 @@ A standalone Kotlin/JVM library for running Seanime-compatible JavaScript manga 
 
 ## Installation
 
-### JitPack
-Add JitPack to `settings.gradle.kts`:
+### GitHub Maven Repository (`mvn-repo`)
+Add the repository to `settings.gradle.kts`:
 ```kotlin
 dependencyResolutionManagement {
     repositories {
         mavenCentral()
-        maven { url = uri("https://jitpack.io") }
+        maven { url = uri("https://raw.githubusercontent.com/verizonkert/seanime-kit/mvn-repo") }
     }
 }
 ```
 Add the dependency:
 ```kotlin
 dependencies {
-    implementation("com.github.verizonkert:seanime-kit:0.1.0")
+    implementation("com.github.verizonkert:seanime-kit:0.1.5")
 }
 ```
 
