@@ -1,0 +1,43 @@
+name: Publish Maven Repo
+
+on:
+  push:
+    tags:
+      - '*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Publish to build/mvn-repo
+        run: ./gradlew publishMavenPublicationToMvnRepoRepository
+
+      - name: Push to mvn-repo branch
+        run: |
+          TMP_DIR=$(mktemp -d)
+          git clone --branch mvn-repo --depth 1 "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" "$TMP_DIR" || {
+            git init "$TMP_DIR"
+            git -C "$TMP_DIR" checkout --orphan mvn-repo
+            git -C "$TMP_DIR" remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          }
+          cp -r build/mvn-repo/* "$TMP_DIR"/
+          git -C "$TMP_DIR" config user.name "github-actions[bot]"
+          git -C "$TMP_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$TMP_DIR" add .
+          git -C "$TMP_DIR" commit -m "Publish seanime-kit ${{ github.ref_name }}" || exit 0
+          git -C "$TMP_DIR" push -u origin mvn-repo
