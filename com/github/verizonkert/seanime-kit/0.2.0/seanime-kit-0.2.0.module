@@ -1,0 +1,178 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "com.github.verizonkert",
+    "module": "seanime-kit",
+    "version": "0.2.0",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "8.11.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "apiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 17,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.10.1"
+          }
+        },
+        {
+          "group": "com.squareup.okhttp3",
+          "module": "okhttp",
+          "version": {
+            "requires": "4.12.0"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "seanime-kit-0.2.0.jar",
+          "url": "seanime-kit-0.2.0.jar",
+          "size": 534825,
+          "sha512": "b75e92e07b7ed404c5eacaa5414f44db22ef362d6c4ad7f4a6e43f5aa00070c3495a3bad7e7fd6c87705d7fdf4f3f054c031ad5ea7d92ebf4a62cef0e2bd1356",
+          "sha256": "f804de630b8280ca881ffbf141714656eabe1698046fa5decd8403fb8f87e400",
+          "sha1": "459a18e4c2629c4d5d2867a1843f9e6265248763",
+          "md5": "e6ef1e39fbd663e6539f7c33a7413052"
+        }
+      ]
+    },
+    {
+      "name": "runtimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 17,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-serialization-json",
+          "version": {
+            "requires": "1.7.3"
+          }
+        },
+        {
+          "group": "io.github.dokar3",
+          "module": "quickjs-kt",
+          "version": {
+            "requires": "1.1.0"
+          }
+        },
+        {
+          "group": "org.jsoup",
+          "module": "jsoup",
+          "version": {
+            "requires": "1.18.1"
+          }
+        },
+        {
+          "group": "org.json",
+          "module": "json",
+          "version": {
+            "requires": "20240303"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-core",
+          "version": {
+            "requires": "1.10.1"
+          }
+        },
+        {
+          "group": "com.squareup.okhttp3",
+          "module": "okhttp",
+          "version": {
+            "requires": "4.12.0"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "seanime-kit-0.2.0.jar",
+          "url": "seanime-kit-0.2.0.jar",
+          "size": 534825,
+          "sha512": "b75e92e07b7ed404c5eacaa5414f44db22ef362d6c4ad7f4a6e43f5aa00070c3495a3bad7e7fd6c87705d7fdf4f3f054c031ad5ea7d92ebf4a62cef0e2bd1356",
+          "sha256": "f804de630b8280ca881ffbf141714656eabe1698046fa5decd8403fb8f87e400",
+          "sha1": "459a18e4c2629c4d5d2867a1843f9e6265248763",
+          "md5": "e6ef1e39fbd663e6539f7c33a7413052"
+        }
+      ]
+    },
+    {
+      "name": "sourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "seanime-kit-0.2.0-sources.jar",
+          "url": "seanime-kit-0.2.0-sources.jar",
+          "size": 39389,
+          "sha512": "a3dd097cda1032aac6ebcf846750a05b56c8ee58cf2d74089ec2ce5f0b7fca6e2c6fa31116f2e802d20a12e70655244072c391c0569a13d6a7a02a7b9a21331a",
+          "sha256": "7e896242ca49e4b38f4c69ae70077deeaebc0b17e8720c7db0e96c3f10b8189d",
+          "sha1": "70f816c1f860d39dd0a0313d6f1ed5f82d8dd1bc",
+          "md5": "cf6ed6b88e41f821da059bf34057a251"
+        }
+      ]
+    },
+    {
+      "name": "javadocElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "javadoc",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "seanime-kit-0.2.0-javadoc.jar",
+          "url": "seanime-kit-0.2.0-javadoc.jar",
+          "size": 261,
+          "sha512": "c0747a0ebfd85fb7b0be71ac56e70c6d2c1879a7e9900c31356eedcd5a4d9194a60505cb191c54c882159d8895b3e1c09470825bb5dd0ee799335121d98e350e",
+          "sha256": "705a3c7eb93ed0e9a94198739b068ef48538c48e543ac89b09cf7ed148d02c4e",
+          "sha1": "1038b71474104da4d62614a2313831c289066a7d",
+          "md5": "eaa2598c37d0906d8d64ed9657102b86"
+        }
+      ]
+    }
+  ]
+}
