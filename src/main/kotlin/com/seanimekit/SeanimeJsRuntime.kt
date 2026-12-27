@@ -3,11 +3,17 @@ package com.seanimekit
 import com.dokar.quickjs.QuickJs
 import com.dokar.quickjs.binding.asyncFunction
 import com.dokar.quickjs.binding.function
-import com.dokar.quickjs.quickJs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -17,7 +23,109 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import java.io.Closeable
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+
+/**
+ * Backing key-value store for the Seanime `$store` global.
+ * Values are serialized as JSON strings so objects, arrays, numbers, and booleans round-trip cleanly.
+ */
+interface SeanimeKeyValueStore {
+    fun get(key: String): String?
+    fun set(key: String, jsonValue: String)
+    fun remove(key: String)
+    fun clear()
+    fun keys(): List<String>
+}
+
+class InMemoryKeyValueStore : SeanimeKeyValueStore {
+    private val map = ConcurrentHashMap<String, String>()
+    override fun get(key: String): String? = map[key]
+    override fun set(key: String, jsonValue: String) { map[key] = jsonValue }
+    override fun remove(key: String) { map.remove(key) }
+    override fun clear() { map.clear() }
+    override fun keys(): List<String> = map.keys.toList()
+}
+
+class FileKeyValueStore(
+    private val file: File,
+    private val onError: ((Throwable) -> Unit)? = null
+) : SeanimeKeyValueStore {
+    private val lock = Any()
+    private val map: MutableMap<String, String> = loadFromDisk()
+
+    private fun loadFromDisk(): MutableMap<String, String> {
+        if (!file.exists()) return mutableMapOf()
+        return runCatching {
+            val obj = JSONObject(file.readText(Charsets.UTF_8))
+            val result = mutableMapOf<String, String>()
+            for (k in obj.keys()) {
+                result[k] = obj.optString(k, "")
+            }
+            result
+        }.onFailure { err ->
+            println("[FileKeyValueStore] Failed to load ${file.absolutePath}: ${err.message}")
+            onError?.invoke(err)
+        }.getOrElse { mutableMapOf() }
+    }
+
+    private fun saveToDisk() {
+        runCatching {
+            file.parentFile?.mkdirs()
+            val obj = JSONObject()
+            for ((k, v) in map) {
+                obj.put(k, v)
+            }
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(obj.toString(), Charsets.UTF_8)
+            try {
+                java.nio.file.Files.move(
+                    tmp.toPath(),
+                    file.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                java.nio.file.Files.move(
+                    tmp.toPath(),
+                    file.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+        }.onFailure { err ->
+            println("[FileKeyValueStore] Failed to save ${file.absolutePath}: ${err.message}")
+            onError?.invoke(err)
+        }
+    }
+
+    override fun get(key: String): String? = synchronized(lock) { map[key] }
+
+    override fun set(key: String, jsonValue: String) {
+        synchronized(lock) {
+            map[key] = jsonValue
+            saveToDisk()
+        }
+    }
+
+    override fun remove(key: String) {
+        synchronized(lock) {
+            map.remove(key)
+            saveToDisk()
+        }
+    }
+
+    override fun clear() {
+        synchronized(lock) {
+            map.clear()
+            saveToDisk()
+        }
+    }
+
+    override fun keys(): List<String> = synchronized(lock) { map.keys.toList() }
+}
 
 /**
  * Sandboxed QuickJS runtime that executes Seanime-compatible `provider.js` scripts.
@@ -25,18 +133,78 @@ import java.util.concurrent.TimeUnit
  * Provides the standard Seanime host globals:
  * - `fetch(url, init)` backed by [OkHttpClient]
  * - `LoadDoc(html)` Cheerio-like HTML selector backed by [Jsoup]
- * - `console.log / warn / error`
+ * - `$store`, `$getUserPreference`, `$storeUserPreference`, `$sleep`
+ * - `URL`, `URLSearchParams`, `FormData`, `Buffer`, `atob`, `btoa`
+ * - `console.log / info / debug / warn / error / trace`
  */
 class SeanimeJsRuntime(
     private val scriptContent: String,
     private val httpClient: OkHttpClient = defaultHttpClient,
-    private val isTypeScript: Boolean = false
-) {
+    private val isTypeScript: Boolean = false,
+    private val store: SeanimeKeyValueStore = InMemoryKeyValueStore(),
+    private val getPreference: (String) -> String? = { null },
+    private val setPreference: (String, String) -> Unit = { _, _ -> },
+    private val callTimeoutMs: Long = 30_000L,
+    private val strictDecode: Boolean = false,
+    private val urlFilter: ((String) -> Boolean)? = null,
+    private val maxResponseBytes: Long = 10L * 1024 * 1024
+) : Closeable {
+    private val effectiveHttpClient: OkHttpClient by lazy {
+        if (urlFilter != null && (httpClient.followRedirects || httpClient.followSslRedirects)) {
+            httpClient.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+        } else {
+            httpClient
+        }
+    }
+    private val callMutex = Mutex()
+    private val jsExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SeanimeJsRuntime").apply { isDaemon = true }
+    }
+    private val jsDispatcher = jsExecutor.asCoroutineDispatcher()
+
+    @Volatile
+    private var vm: QuickJs? = null
+    @Volatile
+    private var closed = false
+    @Volatile
+    private var activeDeferred: CompletableDeferred<String>? = null
+
     private val executableJs: String by lazy {
-        if (isTypeScript || looksLikeTypeScript(scriptContent)) {
+        val stripped = if (isTypeScript || looksLikeTypeScript(scriptContent)) {
             TypeScriptStripper.strip(scriptContent)
         } else {
             scriptContent
+        }
+        substitutePlaceholders(stripped)
+    }
+
+    private fun substitutePlaceholders(code: String): String {
+        if (!code.contains("{{")) return code
+        return Regex("\\{\\{([a-zA-Z0-9_.-]+)\\}\\}").replace(code) { match ->
+            val key = match.groupValues[1]
+            val value = getPreference(key) ?: return@replace match.value
+            escapeForJsString(value)
+        }
+    }
+
+    private fun escapeForJsString(value: String): String = buildString(value.length) {
+        for (ch in value) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\'' -> append("\\'")
+                '`' -> append("\\`")
+                '$' -> append("\\$")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                '\u2028' -> append("\\u2028")
+                '\u2029' -> append("\\u2029")
+                else -> append(ch)
+            }
         }
     }
     private val json = Json {
@@ -45,12 +213,29 @@ class SeanimeJsRuntime(
         coerceInputValues = true
     }
 
-    suspend fun getSettings(): SeanimeSettings {
+    private inline fun <reified T> decodeSettings(raw: String, label: String, strict: Boolean, default: T): T {
+        return runCatching { json.decodeFromString<T>(raw) }
+            .onFailure {
+                println("[SeanimeJsRuntime] $label decode failed: ${it.message}")
+                if (strict || strictDecode) throw IllegalStateException("$label decode failed: ${it.message}", it)
+            }
+            .getOrDefault(default)
+    }
+
+    suspend fun getSettings(strict: Boolean = false): SeanimeSettings {
         val raw = runProviderCall(
             "typeof __provider.getSettings === 'function' ? JSON.stringify(__provider.getSettings()) : '{}'"
         )
-        return runCatching { json.decodeFromString<SeanimeSettings>(raw) }
-            .getOrDefault(SeanimeSettings())
+        return decodeSettings(raw, "getSettings", strict, SeanimeSettings())
+    }
+
+    private inline fun <reified T> decodeList(raw: String, label: String): List<T> {
+        return runCatching { json.decodeFromString<List<T>>(raw) }
+            .onFailure {
+                println("[SeanimeJsRuntime] $label decode failed: ${it.message}")
+                if (strictDecode) throw IllegalStateException("$label decode failed: ${it.message}", it)
+            }
+            .getOrDefault(emptyList())
     }
 
     suspend fun search(query: String, year: Int? = null): List<SeanimeSearchResult> {
@@ -58,25 +243,19 @@ class SeanimeJsRuntime(
             if (year != null) put("year", year)
         }
         val raw = runProviderCall("JSON.stringify(await __provider.search($opts))")
-        return runCatching { json.decodeFromString<List<SeanimeSearchResult>>(raw) }
-            .onFailure { println("[SeanimeJsRuntime] search decode failed: ${it.message}") }
-            .getOrDefault(emptyList())
+        return decodeList(raw, "search")
     }
 
     suspend fun findChapters(mangaId: String): List<SeanimeChapterDetails> {
         val idJson = JSONObject.quote(mangaId)
         val raw = runProviderCall("JSON.stringify(await __provider.findChapters($idJson))")
-        return runCatching { json.decodeFromString<List<SeanimeChapterDetails>>(raw) }
-            .onFailure { println("[SeanimeJsRuntime] findChapters decode failed: ${it.message}") }
-            .getOrDefault(emptyList())
+        return decodeList<SeanimeChapterDetails>(raw, "findChapters").sortedBy { it.index }
     }
 
     suspend fun findChapterPages(chapterId: String): List<SeanimeChapterPage> {
         val idJson = JSONObject.quote(chapterId)
         val raw = runProviderCall("JSON.stringify(await __provider.findChapterPages($idJson))")
-        return runCatching { json.decodeFromString<List<SeanimeChapterPage>>(raw) }
-            .onFailure { println("[SeanimeJsRuntime] findChapterPages decode failed: ${it.message}") }
-            .getOrDefault(emptyList())
+        return decodeList<SeanimeChapterPage>(raw, "findChapterPages").sortedBy { it.index }
     }
 
     suspend fun findMangaDetails(mangaId: String): SeanimeMangaDetails? {
@@ -88,38 +267,261 @@ class SeanimeJsRuntime(
         return runCatching { json.decodeFromString<SeanimeMangaDetails>(raw) }.getOrNull()
     }
 
-    private suspend fun runProviderCall(expression: String): String = withContext(Dispatchers.IO) {
-        val deferred = CompletableDeferred<String>()
-        quickJs(Dispatchers.IO) {
-            bindHostApis(this)
-            function("__tarina_resolve") { args ->
-                deferred.complete(args.getOrNull(0)?.toString() ?: "null")
+    // ── OnlineStream Provider (Anime Streaming) ──────────────────────────────
+
+    suspend fun getAnimeSettings(strict: Boolean = false): SeanimeAnimeSettings {
+        val raw = runProviderCall(
+            "typeof __provider.getSettings === 'function' ? JSON.stringify(__provider.getSettings()) : '{}'"
+        )
+        return decodeSettings(raw, "getAnimeSettings", strict, SeanimeAnimeSettings())
+    }
+
+    suspend fun searchAnime(
+        query: String,
+        media: SeanimeMedia = SeanimeMedia(romajiTitle = query),
+        dub: Boolean = false,
+        year: Int? = null
+    ): List<SeanimeAnimeSearchResult> {
+        val mediaJson = json.encodeToString(media)
+        val opts = JSONObject()
+            .put("media", JSONObject(mediaJson))
+            .put("query", query)
+            .put("dub", dub)
+            .apply { if (year != null) put("year", year) }
+        val raw = runProviderCall("JSON.stringify(await __provider.search($opts))")
+        return decodeList(raw, "searchAnime")
+    }
+
+    suspend fun findEpisodes(animeId: String): List<SeanimeEpisodeDetails> {
+        val idJson = JSONObject.quote(animeId)
+        val raw = runProviderCall("JSON.stringify(await __provider.findEpisodes($idJson))")
+        return decodeList(raw, "findEpisodes")
+    }
+
+    suspend fun findEpisodeServer(episode: SeanimeEpisodeDetails, server: String): SeanimeEpisodeServer? {
+        val epJson = json.encodeToString(episode)
+        val serverJson = JSONObject.quote(server)
+        val raw = runProviderCall("JSON.stringify(await __provider.findEpisodeServer($epJson, $serverJson))")
+        if (raw.isBlank() || raw == "null") return null
+        return runCatching { json.decodeFromString<SeanimeEpisodeServer>(raw) }
+            .onFailure { println("[SeanimeJsRuntime] findEpisodeServer decode failed: ${it.message}") }
+            .getOrNull()
+    }
+
+    // ── Anime Torrent Provider ───────────────────────────────────────────────
+
+    suspend fun getTorrentSettings(strict: Boolean = false): SeanimeTorrentSettings {
+        val raw = runProviderCall(
+            "typeof __provider.getSettings === 'function' ? JSON.stringify(__provider.getSettings()) : '{}'"
+        )
+        return decodeSettings(raw, "getTorrentSettings", strict, SeanimeTorrentSettings())
+    }
+
+    suspend fun searchTorrents(opts: SeanimeTorrentSearchOptions): List<SeanimeTorrent> {
+        val optsJson = json.encodeToString(opts)
+        val raw = runProviderCall("JSON.stringify(await __provider.search($optsJson))")
+        return decodeList(raw, "searchTorrents")
+    }
+
+    suspend fun smartSearchTorrents(opts: SeanimeTorrentSmartSearchOptions): List<SeanimeTorrent> {
+        val optsJson = json.encodeToString(opts)
+        val raw = runProviderCall("JSON.stringify(await __provider.smartSearch($optsJson))")
+        return decodeList(raw, "smartSearchTorrents")
+    }
+
+    suspend fun getLatestTorrents(): List<SeanimeTorrent> {
+        val raw = runProviderCall(
+            "typeof __provider.getLatest === 'function' ? JSON.stringify(await __provider.getLatest()) : '[]'"
+        )
+        return decodeList(raw, "getLatestTorrents")
+    }
+
+    suspend fun getTorrentInfoHash(torrent: SeanimeTorrent): String {
+        val tJson = json.encodeToString(torrent)
+        val raw = runProviderCall("String(await __provider.getTorrentInfoHash($tJson))")
+        return if (raw == "null" || raw == "undefined") "" else raw
+    }
+
+    suspend fun getTorrentMagnetLink(torrent: SeanimeTorrent): String {
+        val tJson = json.encodeToString(torrent)
+        val raw = runProviderCall("String(await __provider.getTorrentMagnetLink($tJson))")
+        return if (raw == "null" || raw == "undefined") "" else raw
+    }
+
+    // ── Custom Source Provider ───────────────────────────────────────────────
+
+    suspend fun getCustomSourceSettings(strict: Boolean = false): SeanimeCustomSourceSettings {
+        val raw = runProviderCall(
+            "typeof __provider.getSettings === 'function' ? JSON.stringify(__provider.getSettings()) : '{}'"
+        )
+        return decodeSettings(raw, "getCustomSourceSettings", strict, SeanimeCustomSourceSettings())
+    }
+
+    suspend fun listCustomAnime(search: String, page: Int = 1, perPage: Int = 20): JsonElement? {
+        val qJson = JSONObject.quote(search)
+        val raw = runProviderCall("JSON.stringify(await __provider.listAnime($qJson, $page, $perPage))")
+        if (raw.isBlank() || raw == "null") return null
+        return runCatching { json.parseToJsonElement(raw) }.getOrNull()
+    }
+
+    suspend fun listCustomManga(search: String, page: Int = 1, perPage: Int = 20): JsonElement? {
+        val qJson = JSONObject.quote(search)
+        val raw = runProviderCall("JSON.stringify(await __provider.listManga($qJson, $page, $perPage))")
+        if (raw.isBlank() || raw == "null") return null
+        return runCatching { json.parseToJsonElement(raw) }.getOrNull()
+    }
+
+    suspend fun getCustomAnime(ids: List<Int>): JsonArray? {
+        val idsJson = JSONArray(ids).toString()
+        val raw = runProviderCall("JSON.stringify(await __provider.getAnime($idsJson))")
+        if (raw.isBlank() || raw == "null") return null
+        return runCatching { json.parseToJsonElement(raw) as? JsonArray }.getOrNull()
+    }
+
+    suspend fun getCustomManga(ids: List<Int>): JsonArray? {
+        val idsJson = JSONArray(ids).toString()
+        val raw = runProviderCall("JSON.stringify(await __provider.getManga($idsJson))")
+        if (raw.isBlank() || raw == "null") return null
+        return runCatching { json.parseToJsonElement(raw) as? JsonArray }.getOrNull()
+    }
+
+    suspend fun getCustomAnimeDetails(id: Int): JsonElement? {
+        val raw = runProviderCall("JSON.stringify(await __provider.getAnimeDetails($id))")
+        if (raw.isBlank() || raw == "null") return null
+        return runCatching { json.parseToJsonElement(raw) }.getOrNull()
+    }
+
+    suspend fun getCustomMangaDetails(id: Int): JsonElement? {
+        val raw = runProviderCall("JSON.stringify(await __provider.getMangaDetails($id))")
+        if (raw.isBlank() || raw == "null") return null
+        return runCatching { json.parseToJsonElement(raw) }.getOrNull()
+    }
+
+    suspend fun getCustomAnimeMetadata(id: Int): JsonElement? {
+        val raw = runProviderCall(
+            "typeof __provider.getAnimeMetadata === 'function' ? JSON.stringify(await __provider.getAnimeMetadata($id)) : 'null'"
+        )
+        if (raw.isBlank() || raw == "null") return null
+        return runCatching { json.parseToJsonElement(raw) }.getOrNull()
+    }
+
+    suspend fun getCustomAnimeWithRelations(id: Int): JsonElement? {
+        val raw = runProviderCall(
+            "typeof __provider.getAnimeWithRelations === 'function' ? JSON.stringify(await __provider.getAnimeWithRelations($id)) : 'null'"
+        )
+        if (raw.isBlank() || raw == "null") return null
+        return runCatching { json.parseToJsonElement(raw) }.getOrNull()
+    }
+
+    private suspend fun getOrCreateVm(): QuickJs {
+        check(!closed) { "SeanimeJsRuntime has been closed" }
+        vm?.let { return it }
+
+        val instance = QuickJs.create(jsDispatcher)
+        try {
+            bindHostApis(instance)
+            instance.function("__tarina_resolve") { args ->
+                activeDeferred?.complete(args.getOrNull(0)?.toString() ?: "null")
             }
-            function("__tarina_reject") { args ->
-                deferred.completeExceptionally(
+            instance.function("__tarina_reject") { args ->
+                activeDeferred?.completeExceptionally(
                     RuntimeException(args.getOrNull(0)?.toString() ?: "Unknown JS error")
                 )
             }
-            evaluate<Any?>(HOST_SHIM_JS, asModule = false)
-            evaluate<Any?>(executableJs, asModule = false)
-            evaluate<Any?>(
-                """
-                (async () => {
-                    try {
-                        const __provider = new Provider();
-                        __tarina_resolve(String($expression));
-                    } catch (e) {
-                        __tarina_reject(e ? ((e.message || String(e)) + "\n" + (e.stack || "")) : "Unknown JS error");
-                    }
-                })()
-                """.trimIndent(),
-                asModule = false
-            )
-            deferred.await()
+            instance.evaluate<Any?>(HOST_SHIM_JS, asModule = false)
+            instance.evaluate<Any?>(executableJs, asModule = false)
+            instance.evaluate<Any?>("const __provider = new Provider();", asModule = false)
+            vm = instance
+            return instance
+        } catch (t: Throwable) {
+            runCatching { instance.close() }
+            throw t
         }
     }
 
+    private suspend fun runProviderCall(expression: String): String = callMutex.withLock {
+        if (closed) throw IllegalStateException("SeanimeJsRuntime is closed")
+        withTimeout(callTimeoutMs) {
+            withContext(jsDispatcher) {
+                if (closed) throw IllegalStateException("SeanimeJsRuntime is closed")
+                val instance = getOrCreateVm()
+                val deferred = CompletableDeferred<String>()
+                activeDeferred = deferred
+                try {
+                    instance.evaluate<Any?>(
+                        """
+                        (async () => {
+                            try {
+                                __tarina_resolve(String($expression));
+                            } catch (e) {
+                                __tarina_reject(e ? ((e.message || String(e)) + "\n" + (e.stack || "")) : "Unknown JS error");
+                            }
+                        })()
+                        """.trimIndent(),
+                        asModule = false
+                    )
+                    deferred.await()
+                } finally {
+                    activeDeferred = null
+                }
+            }
+        }
+    }
+
+    /**
+     * Releases the pooled QuickJS runtime and its dedicated thread.
+     */
+    override fun close() {
+        if (closed) return
+        closed = true
+        activeDeferred?.cancel()
+        activeDeferred = null
+        val existing = vm
+        vm = null
+        if (existing != null) {
+            runCatching {
+                jsExecutor.submit { runCatching { existing.close() } }
+            }
+        }
+        jsExecutor.shutdown()
+        runCatching { jsExecutor.awaitTermination(2, TimeUnit.SECONDS) }
+    }
+
+    fun dispose() = close()
+
     private fun bindHostApis(quickJs: QuickJs) {
+        quickJs.function("__tarina_crypto_hash") { args ->
+            val algo = args.getOrNull(0)?.toString() ?: "SHA-256"
+            val hexIn = args.getOrNull(1)?.toString() ?: ""
+            val bytes = hexToBytes(hexIn)
+            val digest = java.security.MessageDigest.getInstance(algo).digest(bytes)
+            bytesToHex(digest)
+        }
+
+        quickJs.function("__tarina_crypto_hmac") { args ->
+            val algo = args.getOrNull(0)?.toString() ?: "HmacSHA256"
+            val hexIn = args.getOrNull(1)?.toString() ?: ""
+            val hexKey = args.getOrNull(2)?.toString() ?: ""
+            val mac = javax.crypto.Mac.getInstance(algo)
+            mac.init(javax.crypto.spec.SecretKeySpec(hexToBytes(hexKey), algo))
+            bytesToHex(mac.doFinal(hexToBytes(hexIn)))
+        }
+
+        quickJs.function("__tarina_crypto_aes") { args ->
+            val mode = args.getOrNull(0)?.toString() ?: "decrypt"
+            val payload = args.getOrNull(1)?.toString() ?: ""
+            val keyOrPass = args.getOrNull(2)?.toString() ?: ""
+            val isPassphrase = (args.getOrNull(3) as? Boolean) ?: true
+            val ivHex = args.getOrNull(4)?.toString()?.takeIf { it.isNotBlank() && it != "null" }
+            val cipherMode = args.getOrNull(5)?.toString()?.ifBlank { "CBC" } ?: "CBC"
+
+            runCatching {
+                executeAes(mode, payload, keyOrPass, isPassphrase, ivHex, cipherMode)
+            }.getOrElse { e ->
+                throw RuntimeException("CryptoJS.AES.$mode failed: ${e.message}")
+            }
+        }
+
         quickJs.function("__tarina_log") { args ->
             val level = args.getOrNull(0)?.toString() ?: "INFO"
             val msg = args.getOrNull(1)?.toString() ?: ""
@@ -138,6 +540,40 @@ class SeanimeJsRuntime(
         quickJs.asyncFunction("__tarina_sleep") { args ->
             val ms = (args.getOrNull(0) as? Number)?.toLong()?.coerceIn(0L, 30_000L) ?: 0L
             kotlinx.coroutines.delay(ms)
+            null
+        }
+
+        quickJs.function("__tarina_store_get") { args ->
+            val key = args.getOrNull(0)?.toString() ?: return@function null
+            store.get(key)
+        }
+        quickJs.function("__tarina_store_set") { args ->
+            val key = args.getOrNull(0)?.toString() ?: return@function null
+            val jsonVal = args.getOrNull(1)?.toString() ?: "null"
+            store.set(key, jsonVal)
+            null
+        }
+        quickJs.function("__tarina_store_remove") { args ->
+            val key = args.getOrNull(0)?.toString() ?: return@function null
+            store.remove(key)
+            null
+        }
+        quickJs.function("__tarina_store_clear") { _ ->
+            store.clear()
+            null
+        }
+        quickJs.function("__tarina_store_keys") { _ ->
+            JSONArray(store.keys()).toString()
+        }
+
+        quickJs.function("__tarina_pref_get") { args ->
+            val key = args.getOrNull(0)?.toString() ?: return@function null
+            getPreference(key)
+        }
+        quickJs.function("__tarina_pref_set") { args ->
+            val key = args.getOrNull(0)?.toString() ?: return@function null
+            val value = args.getOrNull(1)?.toString() ?: ""
+            setPreference(key, value)
             null
         }
 
@@ -194,6 +630,100 @@ class SeanimeJsRuntime(
         }
     }
 
+    private fun hexToBytes(hex: String): ByteArray {
+        val clean = hex.replace(Regex("[^0-9a-fA-F]"), "")
+        val out = ByteArray(clean.length / 2)
+        for (i in out.indices) {
+            out[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        return out
+    }
+
+    private fun bytesToHex(bytes: ByteArray): String =
+        bytes.joinToString("") { "%02x".format(it) }
+
+    private fun evpKdf(password: ByteArray, salt: ByteArray, keyLen: Int = 32, ivLen: Int = 16): Pair<ByteArray, ByteArray> {
+        val md5 = java.security.MessageDigest.getInstance("MD5")
+        val derived = ByteArray(keyLen + ivLen)
+        var offset = 0
+        var prev = ByteArray(0)
+        while (offset < derived.size) {
+            md5.reset()
+            if (prev.isNotEmpty()) md5.update(prev)
+            md5.update(password)
+            md5.update(salt)
+            prev = md5.digest()
+            val toCopy = minOf(prev.size, derived.size - offset)
+            System.arraycopy(prev, 0, derived, offset, toCopy)
+            offset += toCopy
+        }
+        return derived.copyOfRange(0, keyLen) to derived.copyOfRange(keyLen, keyLen + ivLen)
+    }
+
+    private fun executeAes(
+        mode: String,
+        payload: String,
+        keyOrPass: String,
+        isPassphrase: Boolean,
+        ivHex: String?,
+        cipherMode: String
+    ): String {
+        val transformation = if (cipherMode.equals("ECB", ignoreCase = true)) {
+            "AES/ECB/PKCS5Padding"
+        } else {
+            "AES/CBC/PKCS5Padding"
+        }
+        val cipher = javax.crypto.Cipher.getInstance(transformation)
+
+        if (mode == "encrypt") {
+            val plainBytes = hexToBytes(payload)
+            if (isPassphrase) {
+                val salt = ByteArray(8).also { java.security.SecureRandom().nextBytes(it) }
+                val (keyBytes, ivBytes) = evpKdf(keyOrPass.toByteArray(Charsets.UTF_8), salt)
+                cipher.init(
+                    javax.crypto.Cipher.ENCRYPT_MODE,
+                    javax.crypto.spec.SecretKeySpec(keyBytes, "AES"),
+                    javax.crypto.spec.IvParameterSpec(ivBytes)
+                )
+                val encrypted = cipher.doFinal(plainBytes)
+                val saltedHeader = "Salted__".toByteArray(Charsets.US_ASCII)
+                val full = saltedHeader + salt + encrypted
+                return java.util.Base64.getEncoder().encodeToString(full)
+            } else {
+                val keySpec = javax.crypto.spec.SecretKeySpec(hexToBytes(keyOrPass), "AES")
+                if (cipherMode.equals("ECB", ignoreCase = true) || ivHex == null) {
+                    cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, keySpec)
+                } else {
+                    cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, keySpec, javax.crypto.spec.IvParameterSpec(hexToBytes(ivHex)))
+                }
+                return java.util.Base64.getEncoder().encodeToString(cipher.doFinal(plainBytes))
+            }
+        } else {
+            val rawBytes = java.util.Base64.getDecoder().decode(payload)
+            if (isPassphrase) {
+                val prefix = "Salted__".toByteArray(Charsets.US_ASCII)
+                val hasSalt = rawBytes.size >= 16 && rawBytes.copyOfRange(0, 8).contentEquals(prefix)
+                val salt = if (hasSalt) rawBytes.copyOfRange(8, 16) else ByteArray(0)
+                val cipherBytes = if (hasSalt) rawBytes.copyOfRange(16, rawBytes.size) else rawBytes
+                val (keyBytes, ivBytes) = evpKdf(keyOrPass.toByteArray(Charsets.UTF_8), salt)
+                cipher.init(
+                    javax.crypto.Cipher.DECRYPT_MODE,
+                    javax.crypto.spec.SecretKeySpec(keyBytes, "AES"),
+                    javax.crypto.spec.IvParameterSpec(ivBytes)
+                )
+                return bytesToHex(cipher.doFinal(cipherBytes))
+            } else {
+                val keySpec = javax.crypto.spec.SecretKeySpec(hexToBytes(keyOrPass), "AES")
+                if (cipherMode.equals("ECB", ignoreCase = true) || ivHex == null) {
+                    cipher.init(javax.crypto.Cipher.DECRYPT_MODE, keySpec)
+                } else {
+                    cipher.init(javax.crypto.Cipher.DECRYPT_MODE, keySpec, javax.crypto.spec.IvParameterSpec(hexToBytes(ivHex)))
+                }
+                return bytesToHex(cipher.doFinal(rawBytes))
+            }
+        }
+    }
+
     private fun elementToJson(el: Element): JSONObject {
         val attrs = JSONObject()
         for (attr in el.attributes()) {
@@ -207,6 +737,9 @@ class SeanimeJsRuntime(
     }
 
     private fun executeFetch(url: String, initJson: String?): String {
+        if (urlFilter != null && !urlFilter.invoke(url)) {
+            throw SecurityException("URL blocked by host policy: $url")
+        }
         val init = if (!initJson.isNullOrBlank() && initJson != "undefined" && initJson != "null") {
             runCatching { JSONObject(initJson) }.getOrNull()
         } else null
@@ -248,11 +781,14 @@ class SeanimeJsRuntime(
         var currentReq = reqBuilder.build()
         var hops = 0
         while (true) {
-            httpClient.newCall(currentReq).execute().use { resp ->
+            effectiveHttpClient.newCall(currentReq).execute().use { resp ->
                 val redirectUrl = resp.header("Location")
                 if (resp.code in listOf(301, 302, 303, 307, 308) && !redirectUrl.isNullOrBlank() && hops < 5) {
                     val resolved = currentReq.url.resolve(redirectUrl)
                     if (resolved != null) {
+                        if (urlFilter != null && !urlFilter.invoke(resolved.toString())) {
+                            throw SecurityException("Redirect URL blocked by host policy: $resolved")
+                        }
                         val isDomainMigration = currentReq.method == "POST" &&
                             resolved.host != currentReq.url.host &&
                             resolved.encodedPath == currentReq.url.encodedPath
@@ -276,7 +812,17 @@ class SeanimeJsRuntime(
         for (name in resp.headers.names()) {
             respHeaders.put(name.lowercase(), resp.header(name) ?: "")
         }
-        val bodyText = resp.body?.string() ?: ""
+        val bodyText = resp.body?.let { body ->
+            val src = body.source()
+            val limit = maxResponseBytes
+            if (limit > 0L) {
+                src.request(limit + 1)
+                if (src.buffer.size > limit) {
+                    throw IllegalStateException("Response body exceeds $limit bytes")
+                }
+            }
+            src.readUtf8()
+        } ?: ""
         return JSONObject()
             .put("ok", resp.isSuccessful)
             .put("status", resp.code)
@@ -316,20 +862,27 @@ class SeanimeJsRuntime(
             };
 
             function ${'$'}getUserPreference(key) {
-                return undefined;
+                const v = __tarina_pref_get(String(key));
+                return v === null || v === undefined ? undefined : v;
             }
 
             function ${'$'}storeUserPreference(key, value) {
-                // no-op default
+                __tarina_pref_set(String(key), value === undefined || value === null ? "" : String(value));
             }
 
-            const __memoryStore = {};
             const ${'$'}store = {
-                get: (key) => __memoryStore[String(key)],
-                set: (key, val) => { __memoryStore[String(key)] = val; },
-                remove: (key) => { delete __memoryStore[String(key)]; },
-                clear: () => { for (const k of Object.keys(__memoryStore)) delete __memoryStore[k]; },
-                keys: () => Object.keys(__memoryStore)
+                get: (key) => {
+                    const raw = __tarina_store_get(String(key));
+                    if (raw === null || raw === undefined) return undefined;
+                    try { return JSON.parse(raw); } catch (_) { return raw; }
+                },
+                set: (key, val) => {
+                    const encoded = val === undefined ? "null" : JSON.stringify(val);
+                    __tarina_store_set(String(key), encoded);
+                },
+                remove: (key) => { __tarina_store_remove(String(key)); },
+                clear: () => { __tarina_store_clear(); },
+                keys: () => JSON.parse(__tarina_store_keys())
             };
 
             function ${'$'}sleep(ms) {
@@ -559,6 +1112,257 @@ class SeanimeJsRuntime(
                     return __wrapElements(items);
                 };
             }
+
+            const CryptoJS = (() => {
+                function utf8ToHex(str) {
+                    const b64 = __tarina_base64_encode(String(str));
+                    return base64ToHex(b64);
+                }
+                function hexToUtf8(hex) {
+                    return __tarina_base64_decode(hexToBase64(hex));
+                }
+                function hexToBytes(hex) {
+                    const clean = String(hex || "").replace(/[^0-9a-fA-F]/g, "");
+                    const out = [];
+                    for (let i = 0; i + 1 < clean.length; i += 2) {
+                        out.push(parseInt(clean.slice(i, i + 2), 16));
+                    }
+                    return out;
+                }
+                function bytesToHex(bytes) {
+                    return Array.from(bytes, b => (b & 0xff).toString(16).padStart(2, "0")).join("");
+                }
+                function base64ToHex(b64) {
+                    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                    const clean = String(b64 || "").replace(/=+$/, "").replace(/\s+/g, "");
+                    let bits = 0, val = 0;
+                    const out = [];
+                    for (let i = 0; i < clean.length; i++) {
+                        const idx = chars.indexOf(clean[i]);
+                        if (idx === -1) continue;
+                        val = (val << 6) | idx;
+                        bits += 6;
+                        if (bits >= 8) {
+                            bits -= 8;
+                            out.push((val >> bits) & 0xff);
+                        }
+                    }
+                    return bytesToHex(out);
+                }
+                function hexToBase64(hex) {
+                    const bytes = hexToBytes(hex);
+                    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                    let out = "";
+                    for (let i = 0; i < bytes.length; i += 3) {
+                        const b0 = bytes[i];
+                        const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+                        const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+                        const triplet = (b0 << 16) | (b1 << 8) | b2;
+                        out += chars[(triplet >> 18) & 63];
+                        out += chars[(triplet >> 12) & 63];
+                        out += i + 1 < bytes.length ? chars[(triplet >> 6) & 63] : "=";
+                        out += i + 2 < bytes.length ? chars[triplet & 63] : "=";
+                    }
+                    return out;
+                }
+
+                const enc = {
+                    Hex: {
+                        parse: (s) => wordArray(String(s || "")),
+                        stringify: (wa) => String(wa && wa.__hex ? wa.__hex : "")
+                    },
+                    Utf8: {
+                        parse: (s) => wordArray(utf8ToHex(String(s ?? ""))),
+                        stringify: (wa) => hexToUtf8(wa && wa.__hex ? wa.__hex : "")
+                    },
+                    Base64: {
+                        parse: (s) => wordArray(base64ToHex(String(s || ""))),
+                        stringify: (wa) => hexToBase64(wa && wa.__hex ? wa.__hex : "")
+                    },
+                    Latin1: {
+                        parse: (s) => wordArray(Array.from(String(s ?? ""), c => (c.charCodeAt(0) & 0xff).toString(16).padStart(2, "0")).join("")),
+                        stringify: (wa) => hexToBytes(wa && wa.__hex ? wa.__hex : "").map(b => String.fromCharCode(b)).join("")
+                    }
+                };
+
+                function wordArray(hex) {
+                    const cleanHex = String(hex || "").toLowerCase();
+                    return {
+                        __hex: cleanHex,
+                        sigBytes: cleanHex.length / 2,
+                        toString: (encoder) => (encoder || enc.Hex).stringify({ __hex: cleanHex })
+                    };
+                }
+
+                function toHex(input) {
+                    if (input && typeof input === "object" && typeof input.__hex === "string") return input.__hex;
+                    return utf8ToHex(String(input ?? ""));
+                }
+
+                return {
+                    enc,
+                    lib: {
+                        WordArray: {
+                            create: (words) => {
+                                if (Array.isArray(words)) {
+                                    return wordArray(words.map(w => ((w >>> 0).toString(16).padStart(8, "0"))).join(""));
+                                }
+                                return wordArray("");
+                            }
+                        }
+                    },
+                    mode: { CBC: "CBC", ECB: "ECB" },
+                    pad: { Pkcs7: "Pkcs7" },
+                    MD5: (msg) => wordArray(__tarina_crypto_hash("MD5", toHex(msg))),
+                    SHA1: (msg) => wordArray(__tarina_crypto_hash("SHA-1", toHex(msg))),
+                    SHA256: (msg) => wordArray(__tarina_crypto_hash("SHA-256", toHex(msg))),
+                    SHA512: (msg) => wordArray(__tarina_crypto_hash("SHA-512", toHex(msg))),
+                    HmacMD5: (msg, key) => wordArray(__tarina_crypto_hmac("HmacMD5", toHex(msg), toHex(key))),
+                    HmacSHA1: (msg, key) => wordArray(__tarina_crypto_hmac("HmacSHA1", toHex(msg), toHex(key))),
+                    HmacSHA256: (msg, key) => wordArray(__tarina_crypto_hmac("HmacSHA256", toHex(msg), toHex(key))),
+                    HmacSHA512: (msg, key) => wordArray(__tarina_crypto_hmac("HmacSHA512", toHex(msg), toHex(key))),
+                    AES: {
+                        encrypt: (msg, keyOrPass, cfg) => {
+                            const isPass = typeof keyOrPass === "string";
+                            const keyArg = isPass ? keyOrPass : toHex(keyOrPass);
+                            const ivHex = cfg && cfg.iv ? toHex(cfg.iv) : null;
+                            const modeName = cfg && cfg.mode ? String(cfg.mode) : "CBC";
+                            const b64 = __tarina_crypto_aes("encrypt", toHex(msg), keyArg, isPass, ivHex, modeName);
+                            return {
+                                ciphertext: enc.Base64.parse(b64),
+                                toString: (formatter) => formatter ? formatter.stringify({ ciphertext: enc.Base64.parse(b64) }) : b64
+                            };
+                        },
+                        decrypt: (cipher, keyOrPass, cfg) => {
+                            const isPass = typeof keyOrPass === "string";
+                            const keyArg = isPass ? keyOrPass : toHex(keyOrPass);
+                            const ivHex = cfg && cfg.iv ? toHex(cfg.iv) : null;
+                            const modeName = cfg && cfg.mode ? String(cfg.mode) : "CBC";
+                            const cipherArg = (cipher && cipher.ciphertext)
+                                ? enc.Base64.stringify(cipher.ciphertext)
+                                : (cipher && typeof cipher.__hex === "string" ? hexToBase64(cipher.__hex) : String(cipher ?? ""));
+                            const plainHex = __tarina_crypto_aes("decrypt", cipherArg, keyArg, isPass, ivHex, modeName);
+                            return wordArray(plainHex);
+                        }
+                    }
+                };
+            })();
+
+            globalThis.${'$'}scannerUtils = (() => {
+                const STOP_WORDS = new Set(["the", "a", "an", "of", "and", "to", "in", "on", "at", "for", "with", "by", "from"]);
+                const sanitizeQuery = (q) => String(q ?? "")
+                    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+                    .replace(/\s+/g, " ")
+                    .trim();
+                const getSignificantTokens = (title) => {
+                    const clean = sanitizeQuery(title).toLowerCase();
+                    if (!clean) return [];
+                    const all = clean.split(" ").filter(Boolean);
+                    const sig = all.filter(t => !STOP_WORDS.has(t));
+                    return sig.length > 0 ? sig : all;
+                };
+                const extractSeasonNumber = (title) => {
+                    const m = String(title ?? "").match(/(?:\bseason\s*|\bs)(\d+)\b/i);
+                    return m ? parseInt(m[1], 10) : 0;
+                };
+                const extractPartNumber = (title) => {
+                    const m = String(title ?? "").match(/\b(?:part|cour)\s*(\d+)\b/i);
+                    return m ? parseInt(m[1], 10) : 0;
+                };
+                const normalizeTitle = (title) => {
+                    const raw = String(title ?? "");
+                    const normalized = sanitizeQuery(raw).toLowerCase();
+                    return {
+                        original: raw,
+                        normalized,
+                        tokens: getSignificantTokens(raw),
+                        season: extractSeasonNumber(raw),
+                        part: extractPartNumber(raw)
+                    };
+                };
+                const compareTitles = (a, b) => {
+                    const ta = new Set(getSignificantTokens(a));
+                    const tb = new Set(getSignificantTokens(b));
+                    if (ta.size === 0 || tb.size === 0) return 0;
+                    let inter = 0;
+                    for (const t of ta) if (tb.has(t)) inter++;
+                    return inter / (ta.size + tb.size - inter);
+                };
+                const findBestMatch = (query, candidates) => {
+                    if (!Array.isArray(candidates) || candidates.length === 0) return null;
+                    let best = candidates[0];
+                    let bestScore = -1;
+                    for (const c of candidates) {
+                        const score = compareTitles(query, c);
+                        if (score > bestScore) {
+                            bestScore = score;
+                            best = c;
+                        }
+                    }
+                    return best;
+                };
+                const buildSmartSearchTitles = (titles) => {
+                    const list = Array.isArray(titles) ? titles : (titles ? [titles] : []);
+                    const out = [];
+                    const seen = new Set();
+                    for (const t of list) {
+                        const raw = String(t ?? "").trim();
+                        if (!raw) continue;
+                        for (const v of [raw, sanitizeQuery(raw)]) {
+                            if (v && !seen.has(v.toLowerCase())) {
+                                seen.add(v.toLowerCase());
+                                out.push(v);
+                            }
+                        }
+                    }
+                    return { titles: out };
+                };
+                return {
+                    sanitizeQuery,
+                    getSignificantTokens,
+                    extractSeasonNumber,
+                    extractPartNumber,
+                    normalizeTitle,
+                    compareTitles,
+                    findBestMatch,
+                    buildSmartSearchTitles,
+                    buildSearchQuery: (q) => sanitizeQuery(q),
+                    buildSeasonQuery: (q, s) => (sanitizeQuery(q) + " season " + s).trim(),
+                    buildPartQuery: (q, p) => (sanitizeQuery(q) + " part " + p).trim()
+                };
+            })();
+
+            globalThis.${'$'}habari = (() => {
+                const parse = (input) => {
+                    const raw = String(input ?? "");
+                    const groupMatch = raw.match(/^\s*\[([^\]]+)\]/);
+                    const releaseGroup = groupMatch ? groupMatch[1].trim() : "";
+                    const resMatch = raw.match(/\b(2160p|1440p|1080p|720p|540p|480p|360p|4K)\b/i);
+                    const videoResolution = resMatch ? resMatch[1].toLowerCase() : "";
+                    const seasonMatch = raw.match(/(?:\bS|\bSeason\s*)(\d{1,2})\b/i);
+                    const seasonNumber = seasonMatch ? [String(parseInt(seasonMatch[1], 10))] : [];
+                    const epMatch = raw.match(/(?:\bE|\bEP|\bEpisode\s*|-\s+)(\d{1,4})\b/i);
+                    const episodeNumber = epMatch ? [String(parseInt(epMatch[1], 10))] : [];
+                    const cleaned = raw
+                        .replace(/^\s*\[[^\]]+\]\s*/g, "")
+                        .replace(/\.[a-z0-9]{2,4}$/i, "")
+                        .replace(/\[[^\]]*\]|\([^)]*\)/g, " ")
+                        .replace(/\b(2160p|1440p|1080p|720p|540p|480p|360p|4K|x264|x265|HEVC|10bit|AAC|FLAC|WEB-DL|WEBRip|BluRay|BDRip)\b/gi, " ")
+                        .replace(/(?:\bS\d{1,2}E\d{1,4}|\bSeason\s*\d+|\s-\s+\d+.*)$/i, " ")
+                        .replace(/[._]+/g, " ")
+                        .replace(/\s+/g, " ")
+                        .trim();
+                    return {
+                        title: cleaned || raw,
+                        formatted_title: cleaned || raw,
+                        release_group: releaseGroup,
+                        video_resolution: videoResolution,
+                        season_number: seasonNumber,
+                        episode_number: episodeNumber
+                    };
+                };
+                return { parse };
+            })();
         """.trimIndent()
     }
 }

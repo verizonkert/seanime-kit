@@ -35,9 +35,27 @@ object TypeScriptStripper {
         while (i < tokens.size) {
             val tok = tokens[i]
 
+            // 0. Strip `export` modifier on declarations (`export interface`, `export enum`, `export type`, `export class`, etc.)
+            if (tok.kind == Kind.IDENT && tok.text == "export") {
+                val prevIdx = prevSignificant(i - 1)
+                val atStmtStart = prevIdx < 0 || tokens[prevIdx].text in setOf(";", "{", "}", "\n") ||
+                    tokens[prevIdx].kind == Kind.NEWLINE
+                val nextIdx = peekSignificant(i + 1)
+                if (atStmtStart && nextIdx < tokens.size && tokens[nextIdx].text in setOf(
+                        "interface", "type", "declare", "enum", "class", "function", "async", "const", "let", "var", "abstract"
+                    )
+                ) {
+                    i = nextIdx
+                    continue
+                }
+            }
+
             // 1. Strip top-level `interface Foo { ... }` or `type Foo = ...;` or `declare ...`
             if (tok.kind == Kind.IDENT && (tok.text == "interface" || tok.text == "type" || tok.text == "declare")) {
-                val prevIdx = prevSignificant(i - 1)
+                var prevIdx = prevSignificant(i - 1)
+                if (prevIdx >= 0 && tokens[prevIdx].kind == Kind.IDENT && tokens[prevIdx].text == "export") {
+                    prevIdx = prevSignificant(prevIdx - 1)
+                }
                 val atStmtStart = prevIdx < 0 || tokens[prevIdx].text in setOf(";", "{", "}", "\n") ||
                     tokens[prevIdx].kind == Kind.NEWLINE
                 if (atStmtStart && tok.text == "interface") {
@@ -58,6 +76,24 @@ object TypeScriptStripper {
                 if (atStmtStart && tok.text == "declare") {
                     i = skipTypeAlias(tokens, i + 1)
                     continue
+                }
+            }
+
+            // 1b. Convert `enum Foo { A = 1, B = "x", C }` to `const Foo = { A: 1, B: "x", C: 2 };`
+            if (tok.kind == Kind.IDENT && tok.text == "enum") {
+                var prevIdx = prevSignificant(i - 1)
+                if (prevIdx >= 0 && tokens[prevIdx].kind == Kind.IDENT && tokens[prevIdx].text == "export") {
+                    prevIdx = prevSignificant(prevIdx - 1)
+                }
+                val atStmtStart = prevIdx < 0 || tokens[prevIdx].text in setOf(";", "{", "}", "\n") ||
+                    tokens[prevIdx].kind == Kind.NEWLINE
+                val nameIdx = peekSignificant(i + 1)
+                if (atStmtStart && nameIdx < tokens.size && tokens[nameIdx].kind == Kind.IDENT) {
+                    val braceIdx = peekSignificant(nameIdx + 1)
+                    if (braceIdx < tokens.size && tokens[braceIdx].text == "{") {
+                        i = emitEnumAsObject(tokens, nameIdx, braceIdx, out)
+                        continue
+                    }
                 }
             }
 
@@ -146,7 +182,8 @@ object TypeScriptStripper {
                 }
             }
 
-            // 7. Strip generic `<T, U>` on function/method/constructor calls or declarations
+            // 7. Strip generic `<T, U>` on function/method/constructor calls or declarations,
+            //    and angle-bracket type assertions `<Type>expr`
             if (tok.kind == Kind.PUNCT && tok.text == "<") {
                 val prevIdx = prevSignificant(i - 1)
                 val nextIdx = peekSignificant(i + 1)
@@ -159,6 +196,26 @@ object TypeScriptStripper {
                     if (endGeneric != -1) {
                         val afterGeneric = peekSignificant(endGeneric + 1)
                         if (afterGeneric < tokens.size && tokens[afterGeneric].text in setOf("(", "{", "implements", "extends")) {
+                            i = endGeneric + 1
+                            continue
+                        }
+                    }
+                }
+                val prevAllowsAngleCast = prevIdx < 0 ||
+                    tokens[prevIdx].kind == Kind.NEWLINE ||
+                    tokens[prevIdx].text in setOf("return", "=", "(", "[", ",", ":", "?", "!", "&&", "||", "throw", "yield", "await", ";", "{") ||
+                    (tokens[prevIdx].text == ">" && prevIdx > 0 && tokens[prevIdx - 1].text == "=")
+                val nextIsTypeStart = nextIdx < tokens.size &&
+                    (tokens[nextIdx].kind == Kind.IDENT || tokens[nextIdx].text in setOf("{", "(", "["))
+                if (prevAllowsAngleCast && nextIsTypeStart) {
+                    val endGeneric = findMatchingAngle(tokens, i)
+                    if (endGeneric != -1) {
+                        val afterGeneric = peekSignificant(endGeneric + 1)
+                        if (afterGeneric < tokens.size && (
+                                tokens[afterGeneric].kind in setOf(Kind.IDENT, Kind.NUMBER, Kind.STRING, Kind.REGEX) ||
+                                    tokens[afterGeneric].text in setOf("{", "[", "(", "!", "-", "+", ".")
+                                )
+                        ) {
                             i = endGeneric + 1
                             continue
                         }
@@ -278,9 +335,22 @@ object TypeScriptStripper {
     }
 
     private fun isVarOrParamContext(tokens: List<Token>, identIdx: Int): Boolean {
+        if (tokens[identIdx].text in setOf(
+                "default", "case", "return", "throw", "else", "do", "try",
+                "catch", "finally", "break", "continue", "switch", "if", "for", "while"
+            )
+        ) {
+            return false
+        }
         var idx = identIdx - 1
         while (idx >= 0 && (tokens[idx].kind == Kind.WS || tokens[idx].kind == Kind.COMMENT)) {
             idx--
+        }
+        if (idx >= 2 && tokens[idx].text == "." && tokens[idx - 1].text == "." && tokens[idx - 2].text == ".") {
+            idx -= 3
+            while (idx >= 0 && (tokens[idx].kind == Kind.WS || tokens[idx].kind == Kind.COMMENT)) {
+                idx--
+            }
         }
         if (idx < 0) return false
         val before = tokens[idx]
@@ -414,17 +484,27 @@ object TypeScriptStripper {
     private fun findMatchingAngle(tokens: List<Token>, start: Int): Int {
         var depth = 0
         var brace = 0
+        var paren = 0
+        var bracket = 0
         var i = start
         while (i < tokens.size) {
             val tok = tokens[i]
-            if ((tok.kind == Kind.NEWLINE || tok.text == ";") && brace == 0) return -1
+            if ((tok.kind == Kind.NEWLINE || tok.text == ";") && brace == 0 && paren == 0 && bracket == 0) return -1
             when (tok.text) {
                 "{" -> brace++
-                "}" -> if (brace > 0) brace--
+                "}" -> if (brace > 0) brace-- else return -1
+                "(" -> paren++
+                ")" -> if (paren > 0) paren-- else return -1
+                "[" -> bracket++
+                "]" -> if (bracket > 0) bracket-- else return -1
                 "<" -> depth++
                 ">" -> {
-                    depth--
-                    if (depth == 0) return i
+                    if (i > start && tokens[i - 1].text == "=") {
+                        if (brace == 0 && paren == 0 && bracket == 0) return -1
+                    } else {
+                        depth--
+                        if (depth == 0) return i
+                    }
                 }
             }
             i++
@@ -446,7 +526,7 @@ object TypeScriptStripper {
                     if (stopOnAssign && tok.text == "=" && (i + 1 >= tokens.size || tokens[i + 1].text != ">")) {
                         return i
                     }
-                    if (!stopOnAssign && tok.text in setOf("+", "-", "*", "/", "&&", "||", "===", "!==", "==", "!=", "?")) {
+                    if (!stopOnAssign && tok.text in setOf("+", "-", "*", "/", "&&", "||", "===", "!==", "==", "!=", "?", ":")) {
                         return i
                     }
                     if (tok.kind == Kind.NEWLINE) return i
@@ -457,8 +537,11 @@ object TypeScriptStripper {
                         if (stopOnAssign && brace == 0 && paren == 0 && bracket == 0 && angle == 0) {
                             // Check if this `{` is after `=>` or part of object type `{ a: string }`
                             var back = i - 1
-                            while (back >= start && tokens[back].kind == Kind.WS) back--
-                            if (back >= start && (tokens[back].kind == Kind.IDENT || tokens[back].text in setOf(">", "]", ")", "}"))) {
+                            while (back >= start && (tokens[back].kind == Kind.WS || tokens[back].kind == Kind.COMMENT)) back--
+                            if (back >= start && tokens[back].text != "is" &&
+                                (tokens[back].kind in setOf(Kind.IDENT, Kind.STRING, Kind.NUMBER) ||
+                                    tokens[back].text in setOf(">", "]", ")", "}"))
+                            ) {
                                 return i
                             }
                         }
@@ -560,7 +643,7 @@ object TypeScriptStripper {
                     while (i < n && src[i].isLetter()) i++
                     list.add(Token(Kind.REGEX, src.substring(start, i)))
                 }
-                c == '"' || c == '\'' || c == '`' -> {
+                c == '"' || c == '\'' -> {
                     val quote = c
                     val start = i
                     i++
@@ -576,6 +659,11 @@ object TypeScriptStripper {
                         }
                         i++
                     }
+                    list.add(Token(Kind.STRING, src.substring(start, i)))
+                }
+                c == '`' -> {
+                    val start = i
+                    i = scanTemplateLiteralEnd(src, i)
                     list.add(Token(Kind.STRING, src.substring(start, i)))
                 }
                 c.isLetter() || c == '_' || c == '$' -> {
@@ -595,6 +683,118 @@ object TypeScriptStripper {
             }
         }
         return list
+    }
+
+    private fun emitEnumAsObject(tokens: List<Token>, nameIdx: Int, braceIdx: Int, out: StringBuilder): Int {
+        out.append("const ").append(tokens[nameIdx].text).append(" = {")
+        var i = braceIdx + 1
+        var nextAutoValue = 0
+        var expectMemberName = true
+        while (i < tokens.size) {
+            val tok = tokens[i]
+            if (tok.text == "}") {
+                out.append("}")
+                return i + 1
+            }
+            if (tok.kind == Kind.WS || tok.kind == Kind.NEWLINE || tok.kind == Kind.COMMENT) {
+                out.append(tok.text)
+                i++
+                continue
+            }
+            if (tok.text == ",") {
+                out.append(",")
+                expectMemberName = true
+                i++
+                continue
+            }
+            if (expectMemberName && (tok.kind == Kind.IDENT || tok.kind == Kind.STRING)) {
+                out.append(tok.text)
+                expectMemberName = false
+                var next = i + 1
+                while (next < tokens.size && (tokens[next].kind == Kind.WS || tokens[next].kind == Kind.COMMENT)) {
+                    next++
+                }
+                if (next < tokens.size && tokens[next].text == "=") {
+                    out.append(": ")
+                    i = next + 1
+                    while (i < tokens.size && (tokens[i].kind == Kind.WS || tokens[i].kind == Kind.COMMENT)) {
+                        i++
+                    }
+                    // Track numeric literal so subsequent uninitialized members auto-increment
+                    if (i < tokens.size && tokens[i].kind == Kind.NUMBER) {
+                        tokens[i].text.toIntOrNull()?.let { nextAutoValue = it + 1 }
+                    }
+                    continue
+                } else {
+                    out.append(": ").append(nextAutoValue++)
+                    i++
+                    continue
+                }
+            }
+            out.append(tok.text)
+            i++
+        }
+        return i
+    }
+
+    private fun scanTemplateLiteralEnd(src: String, openBacktickIdx: Int): Int {
+        var i = openBacktickIdx + 1
+        val n = src.length
+        while (i < n) {
+            val ch = src[i]
+            if (ch == '\\') {
+                i += 2
+                continue
+            }
+            if (ch == '$' && i + 1 < n && src[i + 1] == '{') {
+                i += 2
+                var depth = 1
+                while (i < n && depth > 0) {
+                    val ec = src[i]
+                    when {
+                        ec == '\\' -> i += 2
+                        ec == '"' || ec == '\'' -> {
+                            val q = ec
+                            i++
+                            while (i < n) {
+                                if (src[i] == '\\') {
+                                    i += 2
+                                } else if (src[i] == q) {
+                                    i++
+                                    break
+                                } else {
+                                    i++
+                                }
+                            }
+                        }
+                        ec == '`' -> i = scanTemplateLiteralEnd(src, i)
+                        ec == '/' && i + 1 < n && src[i + 1] == '/' -> {
+                            while (i < n && src[i] != '\n') i++
+                        }
+                        ec == '/' && i + 1 < n && src[i + 1] == '*' -> {
+                            i += 2
+                            while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) i++
+                            i = (i + 2).coerceAtMost(n)
+                        }
+                        ec == '{' -> {
+                            depth++
+                            i++
+                        }
+                        ec == '}' -> {
+                            depth--
+                            i++
+                        }
+                        else -> i++
+                    }
+                }
+                continue
+            }
+            if (ch == '`') {
+                return i + 1
+            }
+            i++
+        }
+        return n
     }
 
     private fun isRegexStart(tokens: List<Token>): Boolean {

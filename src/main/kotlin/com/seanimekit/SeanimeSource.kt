@@ -14,7 +14,7 @@ class SeanimeSource(
 ) {
     private val searchCache = ConcurrentHashMap<String, SeanimeSearchResult>()
 
-    suspend fun getSettings(): SeanimeSettings = runtime.getSettings()
+    suspend fun getSettings(strict: Boolean = false): SeanimeSettings = runtime.getSettings(strict)
 
     suspend fun search(query: String, year: Int? = null): List<SeanimeSearchResult> {
         val results = runtime.search(query, year).map { res ->
@@ -46,7 +46,13 @@ class SeanimeSource(
         enrichWithAniList: Boolean = true
     ): SeanimeMangaDetails {
         val cached = searchCache[mangaId]
-        val jsDetails = runCatching { runtime.findMangaDetails(mangaId) }.getOrNull()
+        val jsDetails = try {
+            runtime.findMangaDetails(mangaId)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
 
         val base = SeanimeMangaDetails(
             id = mangaId,
@@ -58,7 +64,8 @@ class SeanimeSource(
             artist = jsDetails?.artist,
             genres = jsDetails?.genres.orEmpty(),
             status = jsDetails?.status,
-            image = jsDetails?.image ?: cached?.image,
+            image = resolveImageUrl(jsDetails?.image ?: cached?.image),
+            imageHeaders = jsDetails?.imageHeaders?.ifEmpty { null } ?: cached?.imageHeaders.orEmpty(),
             rating = jsDetails?.rating
         )
 
@@ -75,8 +82,24 @@ class SeanimeSource(
         }
     }
 
-    suspend fun getChapters(mangaId: String): List<SeanimeChapterDetails> =
-        runtime.findChapters(mangaId)
+    suspend fun getChapters(
+        mangaId: String,
+        language: String? = null,
+        scanlator: String? = null,
+        sortBy: SeanimeChapterSort = SeanimeChapterSort.INDEX,
+        ascending: Boolean = true
+    ): List<SeanimeChapterDetails> {
+        val chapters = runtime.findChapters(mangaId)
+        if (language.isNullOrBlank() && scanlator.isNullOrBlank() && sortBy == SeanimeChapterSort.INDEX && ascending) {
+            return chapters
+        }
+        return chapters.filterAndSort(
+            language = language,
+            scanlator = scanlator,
+            sortBy = sortBy,
+            ascending = ascending
+        )
+    }
 
     suspend fun getPages(chapterId: String): List<SeanimeChapterPage> =
         runtime.findChapterPages(chapterId)

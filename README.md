@@ -1,13 +1,32 @@
 # seanime-kit
 
-A standalone Kotlin/JVM library for running Seanime-compatible JavaScript manga providers (`provider.js`) in any JVM or Android app, with strict `manga-provider` marketplace filtering and automatic, no-login AniList metadata enrichment.
+A standalone, headless Kotlin/JVM library for running Seanime-compatible JavaScript and TypeScript extensions (`manga-provider`, `onlinestream-provider`, `anime-torrent-provider`, and `custom-source`) in any JVM or Android app, with automatic, no-login AniList metadata enrichment.
+
+> **Documentation:** Read the full guides, architecture, and API reference in the **[SeanimeKit Wiki](https://github.com/verizonkert/seanime-kit/wiki)**.
 
 ## Features
 
-- **Sandboxed QuickJS Runtime (`SeanimeJsRuntime`)**: Executes Seanime `provider.js` scripts with `fetch()` (OkHttp), `LoadDoc()` (Jsoup Cheerio-style selector), and `console` shims.
-- **Manga-Only Marketplace Parser (`SeanimeRepoParser`)**: Parses Seanime Marketplace JSON indexes (e.g. `Seanime-Marketplace`) or single `manifest.json` files and filters strictly to `type == "manga-provider"` (ignoring anime streams, torrents, and UI plugins).
-- **Full Manga Details (`AniListMetadataEnricher`)**: Automatically enriches `description`, `genres`, `status`, `author`, `artist`, `rating`, and fallback cover images via AniList's public GraphQL API with **no user login required**.
-- **Extension Manager (`SeanimeKitManager`)**: Installs, discovers, caches, and uninstalls extensions in any directory (`java.io.File`).
+### 1. All 4 Headless Seanime Provider Types
+- **Manga (`SeanimeSource`)**: `search`, `getMangaDetails`, `getChapters` (with language/scanlator/sort options), `getPages` (stably ordered by `index`).
+- **Anime Streaming (`SeanimeAnimeSource`)**: `search`, `getEpisodes`, `getEpisodeServer`, `getAllEpisodeServers`.
+- **Anime Torrents (`SeanimeTorrentSource`)**: `search`, `smartSearch`, `getLatest`, `getTorrentInfoHash`, `getTorrentMagnetLink`.
+- **Custom Sources (`SeanimeCustomSource`)**: `listAnimePaged`, `listMangaPaged`, `getAnime`, `getManga`, `getAnimeDetails`, `getMangaDetails`, `getAnimeMetadata`, `getAnimeWithRelations`, plus typed convenience models (`SeanimeCustomSourceMedia`, `SeanimeCustomSourceMetadata`).
+*(Desktop UI `plugin` entries are skipped by design.)*
+
+### 2. Marketplace, Filtering, Sorting & Capabilities
+- **Repository Parser (`SeanimeRepoParser`)**: Supports both `payloadURI` and `manifestURI`-only marketplace feeds, `tags`, `permissions`, `userConfig`, `isNSFW`, and throwing (`...OrThrow`) vs non-throwing fetch APIs.
+- **Catalog Filter & Sort**: Filter by `types`, `languages` (with `includeMultiLanguage`), `tags`, `scriptLanguages`, `excludeNsfw`/`nsfwOnly`, `author`, `query`, `requiresConfig`; sort by `NAME`, `LANGUAGE`, `TYPE`, `AUTHOR`, or SemVer `VERSION`; extract case-normalized facets (`availableLanguages`, `availableTags`, `availableTypes`).
+- **Unified Capabilities (`getCapabilities()`)**: Combines manifest flags with provider `getSettings(strict = true)` (`supportsMultiLanguage`, `supportsMultiScanlator`, `episodeServers`, `supportsDub`, `canSmartSearch`, `smartSearchFilters`, `supportsAdult`, `supportsAnime`, `supportsManga`, `settingsError`).
+- **Result Helpers**: Chapter filter/sort (`SeanimeChapterSort.CHAPTER`, `INDEX`, `UPDATED_AT`, `RATING`) and torrent filter/sort (`SeanimeTorrentFilter`, `SeanimeTorrentSort`), keeping missing values last in both directions.
+
+### 3. Sandboxed JS/TS Runtime & Host Shims
+- **TypeScript Support (`TypeScriptStripper`)**: Strips `interface`, `type`, `enum`, `export`, rest parameters, type predicates, angle-bracket casts, and handles nested template literals — no Node.js or `esbuild` required.
+- **Pooled QuickJS Engine (`SeanimeJsRuntime`)**: Reuses a single-threaded VM per extension (`Closeable`), serialized with `callMutex` and bounded by async `callTimeoutMs` *(QuickJS does not interrupt synchronous infinite loops mid-instruction)*.
+- **Seanime Host Shims**: `fetch()` (OkHttp, domain-migration redirect preservation, `maxResponseBytes` cap, optional `urlFilter`), `LoadDoc()` (Jsoup Cheerio-style selector), `CryptoJS` (`MD5`, `SHA1/256/512`, `HmacSHA256/512`, `AES`), `$store`, `$getUserPreference`, `{{placeholder}}` substitution with `userConfig` defaults, `$scannerUtils`, `$habari.parse`, `URL`, `URLSearchParams`, `FormData`, `Buffer`, and `$sleep`.
+
+### 4. Extension Lifecycle & Manga Enrichment
+- **Extension Manager (`SeanimeKitManager : Closeable`)**: Staged installs with backup/rollback and `$store` preservation, startup recovery for leftover temp folders, sanitized-ID collision detection, enable/disable (`disabled.json`), validation, selective reload, SemVer update checks (`checkForUpdates`), and `onPersistenceError` reporting.
+- **Automatic Manga Enrichment (`AniListMetadataEnricher`)**: Fills missing `description`, `genres`, `status`, `author`, `artist`, `rating`, and fallback cover images via AniList's public GraphQL API with **no user login required**.
 
 ## Installation
 
@@ -24,7 +43,7 @@ dependencyResolutionManagement {
 Add the dependency:
 ```kotlin
 dependencies {
-    implementation("com.github.verizonkert:seanime-kit:0.1.5")
+    implementation("com.github.verizonkert:seanime-kit:0.2.0")
 }
 ```
 
@@ -32,31 +51,49 @@ dependencies {
 ```bash
 ./gradlew publishToMavenLocal
 ```
-Then add `mavenLocal()` to repositories and depend on `com.github.verizonkert:seanime-kit:0.1.0`.
+Then add `mavenLocal()` to repositories and depend on `com.github.verizonkert:seanime-kit:0.2.0`.
 
 ## Quick Usage
 
 ```kotlin
-import com.seanimekit.SeanimeKitManager
-import com.seanimekit.SeanimeRepoParser
+import com.seanimekit.*
 import java.io.File
 
 suspend fun example() {
     val manager = SeanimeKitManager(File("extensions/seanime"))
 
-    // 1. Fetch only manga-provider extensions from a Seanime Marketplace URL
-    val mangaExtensions = SeanimeRepoParser.fetchMangaExtensions(
-        "https://raw.githubusercontent.com/Bas1874/Seanime-Marketplace/refs/heads/main/Marketplace/Main.json"
+    // 1. Fetch supported extensions and filter/sort them
+    val all = SeanimeRepoParser.fetchExtensions(
+        "https://raw.githubusercontent.com/Bas1874/Seanime-Marketplace/main/Marketplace/Main.json"
+    )
+    val englishManga = all.filterAndSort(
+        SeanimeExtensionFilter(
+            types = setOf(SeanimeExtensionType.MANGA_PROVIDER),
+            languages = setOf("en"),
+            excludeNsfw = true
+        ),
+        sortBy = SeanimeExtensionSort.NAME
     )
 
-    // 2. Install one locally (or use installFromManifestUrl(url))
-    val installed = manager.installFromRemote(mangaExtensions.first())
-    val source = manager.getOrLoadSource(installed)
+    // 2. Install & inspect capabilities
+    val installed = manager.installFromRemote(englishManga.first())
+    val caps = manager.getCapabilities(installed)
 
     // 3. Search, fetch enriched manga details, chapters, and pages
+    val source = manager.getOrLoadSource(installed)
     val results = source.search("Solo Leveling")
-    val details = source.getMangaDetails(results.first().id) // enriched via AniList
-    val chapters = source.getChapters(results.first().id)
+    val details = source.getMangaDetails(results.first().id)
+    val chapters = source.getChapters(results.first().id).filterAndSort(ascending = true)
     val pages = source.getPages(chapters.first().id)
 }
 ```
+
+## Documentation & Wiki
+
+Full documentation, examples, and API references are available in the **[SeanimeKit Wiki](https://github.com/verizonkert/seanime-kit/wiki)**:
+- [Quick Start](https://github.com/verizonkert/seanime-kit/wiki/Quick-Start)
+- [API Reference](https://github.com/verizonkert/seanime-kit/wiki/API-Reference)
+- [Host API Bindings](https://github.com/verizonkert/seanime-kit/wiki/06-Host-API-Bindings)
+- [Extension Management](https://github.com/verizonkert/seanime-kit/wiki/08-Extension-Management)
+- [Source API, Filtering & Capabilities](https://github.com/verizonkert/seanime-kit/wiki/09-Source-API)
+- [App Integration Guide](https://github.com/verizonkert/seanime-kit/wiki/13-App-Integration)
