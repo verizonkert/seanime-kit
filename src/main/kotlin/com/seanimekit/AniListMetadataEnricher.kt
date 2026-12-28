@@ -67,6 +67,29 @@ object AniListMetadataEnricher {
         base
     }
 
+    /**
+     * Fills missing `image` URLs on [results] via AniList's public API (up to [maxLookups]
+     * uncached network lookups to respect AniList rate limits).
+     */
+    suspend fun enrichSearchResults(
+        results: List<SeanimeSearchResult>,
+        maxLookups: Int = 6
+    ): List<SeanimeSearchResult> {
+        var lookups = 0
+        return results.map { res ->
+            if (!res.image.isNullOrBlank()) return@map res
+            val key = res.title.trim().lowercase()
+            val cached = cache[key]
+            if (cached != null) {
+                return@map if (!cached.image.isNullOrBlank()) res.copy(image = cached.image) else res
+            }
+            if (lookups >= maxLookups) return@map res
+            lookups++
+            val enriched = enrich(SeanimeMangaDetails(id = res.id, title = res.title), res.synonyms)
+            if (!enriched.image.isNullOrBlank()) res.copy(image = enriched.image) else res
+        }
+    }
+
     private fun merge(base: SeanimeMangaDetails, meta: SeanimeMangaDetails): SeanimeMangaDetails {
         return base.copy(
             title = base.title?.takeIf { it.isNotBlank() } ?: meta.title,

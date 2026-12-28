@@ -16,10 +16,17 @@ class SeanimeSource(
 
     suspend fun getSettings(strict: Boolean = false): SeanimeSettings = runtime.getSettings(strict)
 
-    suspend fun search(query: String, year: Int? = null): List<SeanimeSearchResult> {
-        val results = runtime.search(query, year).map { res ->
+    suspend fun search(
+        query: String,
+        year: Int? = null,
+        enrichMissingImages: Boolean = false
+    ): List<SeanimeSearchResult> {
+        var results = runtime.search(query, year).map { res ->
             val resolvedImg = resolveImageUrl(res.image)
             if (resolvedImg != res.image) res.copy(image = resolvedImg) else res
+        }
+        if (enrichMissingImages && results.any { it.image.isNullOrBlank() }) {
+            results = AniListMetadataEnricher.enrichSearchResults(results)
         }
         results.forEach { searchCache[it.id] = it }
         return results

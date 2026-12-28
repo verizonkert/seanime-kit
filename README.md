@@ -28,6 +28,19 @@ A standalone, headless Kotlin/JVM library for running Seanime-compatible JavaScr
 - **Extension Manager (`SeanimeKitManager : Closeable`)**: Staged installs with backup/rollback and `$store` preservation, startup recovery for leftover temp folders, sanitized-ID collision detection, enable/disable (`disabled.json`), validation, selective reload, SemVer update checks (`checkForUpdates`), and `onPersistenceError` reporting.
 - **Automatic Manga Enrichment (`AniListMetadataEnricher`)**: Fills missing `description`, `genres`, `status`, `author`, `artist`, `rating`, and fallback cover images via AniList's public GraphQL API with **no user login required**.
 
+### 5. Optional AniList Discovery & Metadata Module (`seanime-kit-anilist`)
+- **Headless AniList Client (`AniListMangaClient`)**: Fetches `Trending Manga` (JP), `Trending Manhwa` (KR), `Trending Manhua` (CN), genre-filtered discovery, AniList search, full media details (`author`, `artist`, `startDateLabel`, `chapters`, `volumes`, `format`, `rankings`, `idMal`, `siteUrl`, `popularity`, `favourites`, `synonyms`), **Characters**, **Relations**, and **Recommendations** with zero UI dependencies.
+- **Source Matching**: `findSourceCandidates()`, `pickBestMatch()`, and `loadChaptersForMedia()` match AniList entries to any `SeanimeSource` (with English/Romaji fallback) so you can build any custom UI on top.
+- **Chapter Downloader (`ChapterDownloader`)**: Headless single-chapter (`downloadChapter`) and concurrent bulk-chapter (`downloadChapters`) downloads with `SeanimeChapterPage.headers` forwarding, atomic page writes, `chapter.json` completion markers, and offline helpers (`isChapterDownloaded`, `getDownloadedPageFiles`, `deleteDownloadedChapter`).
+- **No Hardcoded Repo URLs**: Neither library hardcodes a marketplace URL—your app passes any `repoUrl` to `SeanimeRepoParser` and `SeanimeKitManager`.
+
+## Architecture & Modules
+
+| Module | Artifact | Description |
+| :--- | :--- | :--- |
+| **`:` (root)** | `com.github.verizonkert:seanime-kit:0.3.0` | Headless-only extension engine (QuickJS runtime, repo parser, manager, providers, filter/sort). |
+| **`:anilist`** | `com.github.verizonkert:seanime-kit-anilist:0.3.0` | Optional headless AniList metadata & source-matching client (includes `seanime-kit` via `api`). |
+
 ## Installation
 
 ### GitHub Maven Repository (`mvn-repo`)
@@ -40,10 +53,14 @@ dependencyResolutionManagement {
     }
 }
 ```
-Add the dependency:
+Add **one** of the dependencies depending on your app:
 ```kotlin
 dependencies {
-    implementation("com.github.verizonkert:seanime-kit:0.2.0")
+    // Option 1: Headless extension engine only (bring your own metadata + UI)
+    implementation("com.github.verizonkert:seanime-kit:0.3.0")
+
+    // Option 2: Headless extension engine + AniList metadata client (bring your own custom UI)
+    // implementation("com.github.verizonkert:seanime-kit-anilist:0.3.0")
 }
 ```
 
@@ -51,7 +68,7 @@ dependencies {
 ```bash
 ./gradlew publishToMavenLocal
 ```
-Then add `mavenLocal()` to repositories and depend on `com.github.verizonkert:seanime-kit:0.2.0`.
+Then add `mavenLocal()` to repositories and depend on `com.github.verizonkert:seanime-kit:0.3.0` or `com.github.verizonkert:seanime-kit-anilist:0.3.0`.
 
 ## Quick Usage
 
@@ -85,6 +102,25 @@ suspend fun example() {
     val details = source.getMangaDetails(results.first().id)
     val chapters = source.getChapters(results.first().id).filterAndSort(ascending = true)
     val pages = source.getPages(chapters.first().id)
+}
+```
+
+### Using `seanime-kit-anilist` (Optional AniList Discovery + Chapter Downloads)
+```kotlin
+import com.seanimekit.anilist.AniListMangaClient
+import com.seanimekit.anilist.ChapterDownloader
+import java.io.File
+
+suspend fun discoverAndDownload(source: SeanimeSource, downloadsDir: File) {
+    val anilist = AniListMangaClient()
+    val sections = anilist.fetchDiscoverSections(genre = "Action")
+    val first = sections.first().items.first()
+    val extras = anilist.fetchMediaExtras(first.id) // characters, relations, recommendations
+    val match = anilist.loadChaptersForMedia(first, source)
+
+    // Single or bulk chapter download (forwards page headers automatically)
+    val downloader = ChapterDownloader()
+    downloader.downloadChapters(source, first.title, match.chapters.take(5), downloadsDir, concurrency = 2)
 }
 ```
 
