@@ -24,7 +24,9 @@ class SeanimeKitManager(
     private val getPreference: ((extensionId: String, key: String) -> String?)? = null,
     private val setPreference: ((extensionId: String, key: String, value: String) -> Unit)? = null,
     private val urlFilter: ((String) -> Boolean)? = null,
-    private val onPersistenceError: ((Throwable) -> Unit)? = null
+    private val onPersistenceError: ((Throwable) -> Unit)? = null,
+    private val browserBridge: SeanimeBrowserBridge? = null,
+    private val isOffline: () -> Boolean = { false }
 ) : java.io.Closeable {
     private val manifestFile = "manifest.json"
     private val scriptFile = "provider.js"
@@ -507,7 +509,9 @@ class SeanimeKitManager(
                     store = store,
                     getPreference = prefGetter,
                     setPreference = prefSetter,
-                    urlFilter = urlFilter
+                    urlFilter = urlFilter,
+                    browserBridge = browserBridge,
+                    isOffline = isOffline
                 )
             } else {
                 SeanimeJsRuntime(
@@ -516,7 +520,9 @@ class SeanimeKitManager(
                     store = store,
                     getPreference = prefGetter,
                     setPreference = prefSetter,
-                    urlFilter = urlFilter
+                    urlFilter = urlFilter,
+                    browserBridge = browserBridge,
+                    isOffline = isOffline
                 )
             }
         }

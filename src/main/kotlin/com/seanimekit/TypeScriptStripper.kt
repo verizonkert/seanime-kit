@@ -223,7 +223,11 @@ object TypeScriptStripper {
                 }
             }
 
-            out.append(tok.text)
+            if (tok.kind == Kind.STRING && tok.text.startsWith("`") && tok.text.contains("\${")) {
+                out.append(stripTemplateLiteral(tok.text))
+            } else {
+                out.append(tok.text)
+            }
             i++
         }
 
@@ -731,10 +735,83 @@ object TypeScriptStripper {
                     continue
                 }
             }
-            out.append(tok.text)
+            if (tok.kind == Kind.STRING && tok.text.startsWith("`") && tok.text.contains("\${")) {
+                out.append(stripTemplateLiteral(tok.text))
+            } else {
+                out.append(tok.text)
+            }
             i++
         }
         return i
+    }
+
+    private fun stripTemplateLiteral(tpl: String): String {
+        val out = StringBuilder(tpl.length)
+        var i = 0
+        val n = tpl.length
+        while (i < n) {
+            val ch = tpl[i]
+            if (ch == '\\' && i + 1 < n) {
+                out.append(tpl, i, i + 2)
+                i += 2
+                continue
+            }
+            if (ch == '$' && i + 1 < n && tpl[i + 1] == '{') {
+                out.append("\${")
+                i += 2
+                val exprStart = i
+                var depth = 1
+                while (i < n && depth > 0) {
+                    val ec = tpl[i]
+                    when {
+                        ec == '\\' -> i += 2
+                        ec == '"' || ec == '\'' -> {
+                            val q = ec
+                            i++
+                            while (i < n) {
+                                if (tpl[i] == '\\') {
+                                    i += 2
+                                } else if (tpl[i] == q) {
+                                    i++
+                                    break
+                                } else {
+                                    i++
+                                }
+                            }
+                        }
+                        ec == '`' -> i = scanTemplateLiteralEnd(tpl, i)
+                        ec == '/' && i + 1 < n && tpl[i + 1] == '/' -> {
+                            while (i < n && tpl[i] != '\n') i++
+                        }
+                        ec == '/' && i + 1 < n && tpl[i + 1] == '*' -> {
+                            i += 2
+                            while (i + 1 < n && !(tpl[i] == '*' && tpl[i + 1] == '/')) i++
+                            i = (i + 2).coerceAtMost(n)
+                        }
+                        ec == '{' -> {
+                            depth++
+                            i++
+                        }
+                        ec == '}' -> {
+                            depth--
+                            if (depth == 0) break
+                            i++
+                        }
+                        else -> i++
+                    }
+                }
+                val expr = tpl.substring(exprStart, i)
+                out.append(strip(expr))
+                if (i < n && tpl[i] == '}') {
+                    out.append('}')
+                    i++
+                }
+                continue
+            }
+            out.append(ch)
+            i++
+        }
+        return out.toString()
     }
 
     private fun scanTemplateLiteralEnd(src: String, openBacktickIdx: Int): Int {

@@ -38,8 +38,8 @@ A standalone, headless Kotlin/JVM library for running Seanime-compatible JavaScr
 
 | Module | Artifact | Description |
 | :--- | :--- | :--- |
-| **`:` (root)** | `com.github.verizonkert:seanime-kit:0.3.0` | Headless-only extension engine (QuickJS runtime, repo parser, manager, providers, filter/sort). |
-| **`:anilist`** | `com.github.verizonkert:seanime-kit-anilist:0.3.0` | Optional headless AniList metadata & source-matching client (includes `seanime-kit` via `api`). |
+| **`:` (root)** | `com.github.verizonkert:seanime-kit:0.3.1` | Headless-only extension engine (QuickJS runtime, repo parser, manager, providers, filter/sort). |
+| **`:anilist`** | `com.github.verizonkert:seanime-kit-anilist:0.3.1` | Optional headless AniList metadata & source-matching client (includes `seanime-kit` via `api`). |
 
 ## Installation
 
@@ -57,10 +57,10 @@ Add **one** of the dependencies depending on your app:
 ```kotlin
 dependencies {
     // Option 1: Headless extension engine only (bring your own metadata + UI)
-    implementation("com.github.verizonkert:seanime-kit:0.3.0")
+    implementation("com.github.verizonkert:seanime-kit:0.3.1")
 
     // Option 2: Headless extension engine + AniList metadata client (bring your own custom UI)
-    // implementation("com.github.verizonkert:seanime-kit-anilist:0.3.0")
+    // implementation("com.github.verizonkert:seanime-kit-anilist:0.3.1")
 }
 ```
 
@@ -68,7 +68,7 @@ dependencies {
 ```bash
 ./gradlew publishToMavenLocal
 ```
-Then add `mavenLocal()` to repositories and depend on `com.github.verizonkert:seanime-kit:0.3.0` or `com.github.verizonkert:seanime-kit-anilist:0.3.0`.
+Then add `mavenLocal()` to repositories and depend on `com.github.verizonkert:seanime-kit:0.3.1` or `com.github.verizonkert:seanime-kit-anilist:0.3.1`.
 
 ## Quick Usage
 

@@ -147,7 +147,9 @@ class SeanimeJsRuntime(
     private val callTimeoutMs: Long = 30_000L,
     private val strictDecode: Boolean = false,
     private val urlFilter: ((String) -> Boolean)? = null,
-    private val maxResponseBytes: Long = 10L * 1024 * 1024
+    private val maxResponseBytes: Long = 10L * 1024 * 1024,
+    private val browserBridge: SeanimeBrowserBridge? = null,
+    private val isOffline: () -> Boolean = { false }
 ) : Closeable {
     private val effectiveHttpClient: OkHttpClient by lazy {
         if (urlFilter != null && (httpClient.followRedirects || httpClient.followSslRedirects)) {
@@ -171,6 +173,10 @@ class SeanimeJsRuntime(
     private var closed = false
     @Volatile
     private var activeDeferred: CompletableDeferred<String>? = null
+    private val browserSessions = java.util.concurrent.ConcurrentHashMap<String, SeanimeBrowserSession>()
+    private val browserSessionSeq = java.util.concurrent.atomic.AtomicInteger(0)
+    private val jsoupDocs = java.util.concurrent.ConcurrentHashMap<String, Pair<org.jsoup.nodes.Document, Map<Element, Int>>>()
+    private val jsoupDocSeq = java.util.concurrent.atomic.AtomicInteger(0)
 
     private val executableJs: String by lazy {
         val stripped = if (isTypeScript || looksLikeTypeScript(scriptContent)) {
@@ -476,6 +482,9 @@ class SeanimeJsRuntime(
         closed = true
         activeDeferred?.cancel()
         activeDeferred = null
+        browserSessions.values.forEach { runCatching { it.close() } }
+        browserSessions.clear()
+        jsoupDocs.clear()
         val existing = vm
         vm = null
         if (existing != null) {
@@ -617,17 +626,203 @@ class SeanimeJsRuntime(
                 .toString()
         }
 
-        quickJs.function("__tarina_jsoup_select") { args ->
+        quickJs.function("__tarina_jsoup_parse") { args ->
             val html = args.getOrNull(0)?.toString() ?: ""
+            val doc = Jsoup.parse(html)
+            val all = doc.getAllElements()
+            val indexMap = java.util.IdentityHashMap<Element, Int>(all.size)
+            for (idx in all.indices) {
+                indexMap[all[idx]] = idx
+            }
+            val docId = "doc-${jsoupDocSeq.incrementAndGet()}"
+            jsoupDocs[docId] = doc to indexMap
+            docId
+        }
+
+        quickJs.function("__tarina_jsoup_select") { args ->
+            val htmlOrDocId = args.getOrNull(0)?.toString() ?: ""
             val selector = args.getOrNull(1)?.toString() ?: ""
-            val doc = Jsoup.parseBodyFragment(html)
+            val docEntry = jsoupDocs[htmlOrDocId]
+            val doc = docEntry?.first ?: Jsoup.parseBodyFragment(htmlOrDocId)
             val elements = if (selector.isBlank()) doc.body().children() else doc.select(selector)
             val out = JSONArray()
             for (el in elements) {
-                out.put(elementToJson(el))
+                val idx = docEntry?.second?.get(el) ?: -1
+                out.put(elementToJson(el, if (docEntry != null) htmlOrDocId else null, idx))
             }
             out.toString()
         }
+
+        quickJs.function("__tarina_jsoup_nav") { args ->
+            val docId = args.getOrNull(0)?.toString() ?: return@function "[]"
+            val elemIdx = (args.getOrNull(1) as? Number)?.toInt() ?: -1
+            val op = args.getOrNull(2)?.toString() ?: ""
+            val sel = args.getOrNull(3)?.toString()?.takeIf { it.isNotBlank() && it != "null" && it != "undefined" }
+            val untilSel = args.getOrNull(4)?.toString()?.takeIf { it.isNotBlank() && it != "null" && it != "undefined" }
+
+            val (doc, indexMap) = jsoupDocs[docId] ?: return@function "[]"
+            val all = doc.getAllElements()
+            val el = all.getOrNull(elemIdx) ?: return@function "[]"
+
+            fun matchesOptional(target: Element, query: String?): Boolean =
+                query == null || runCatching { target.`is`(query) }.getOrDefault(false)
+
+            val resultList: List<Element> = when (op) {
+                "find" -> if (sel == null) emptyList() else el.select(sel).filter { it != el }
+                "children" -> el.children().filter { matchesOptional(it, sel) }
+                "parent" -> {
+                    val p: Element? = el.parent()
+                    if (p != null && p.tagName() != "#root" && matchesOptional(p, sel)) listOf(p) else emptyList()
+                }
+                "parents" -> el.parents().filter { it.tagName() != "#root" && matchesOptional(it, sel) }
+                "parentsUntil" -> {
+                    val acc = mutableListOf<Element>()
+                    for (p in el.parents()) {
+                        if (p.tagName() == "#root") break
+                        if (sel != null && runCatching { p.`is`(sel) }.getOrDefault(false)) break
+                        if (matchesOptional(p, untilSel)) acc.add(p)
+                    }
+                    acc
+                }
+                "next" -> {
+                    val n: Element? = el.nextElementSibling()
+                    if (n != null && matchesOptional(n, sel)) listOf(n) else emptyList()
+                }
+                "nextAll" -> el.nextElementSiblings().filter { matchesOptional(it, sel) }
+                "nextUntil" -> {
+                    val acc = mutableListOf<Element>()
+                    for (s in el.nextElementSiblings()) {
+                        if (sel != null && runCatching { s.`is`(sel) }.getOrDefault(false)) break
+                        if (matchesOptional(s, untilSel)) acc.add(s)
+                    }
+                    acc
+                }
+                "prev" -> {
+                    val p: Element? = el.previousElementSibling()
+                    if (p != null && matchesOptional(p, sel)) listOf(p) else emptyList()
+                }
+                "prevAll" -> el.previousElementSiblings().filter { matchesOptional(it, sel) }
+                "prevUntil" -> {
+                    val acc = mutableListOf<Element>()
+                    for (s in el.previousElementSiblings()) {
+                        if (sel != null && runCatching { s.`is`(sel) }.getOrDefault(false)) break
+                        if (matchesOptional(s, untilSel)) acc.add(s)
+                    }
+                    acc
+                }
+                "siblings" -> el.siblingElements().filter { matchesOptional(it, sel) }
+                "has" -> if (sel != null && el.selectFirst(sel) != null) listOf(el) else emptyList()
+                "is" -> if (sel != null && runCatching { el.`is`(sel) }.getOrDefault(false)) listOf(el) else emptyList()
+                else -> emptyList()
+            }
+
+            val out = JSONArray()
+            for (target in resultList) {
+                val idx = indexMap[target] ?: -1
+                out.put(elementToJson(target, docId, idx))
+            }
+            out.toString()
+        }
+
+        quickJs.function("__tarina_is_offline") { _ ->
+            isOffline()
+        }
+
+        quickJs.function("__tarina_torrent_magnet") { args ->
+            val b64 = args.getOrNull(0)?.toString()
+                ?: throw IllegalArgumentException("\$torrentUtils.getMagnetLinkFromTorrentData: missing base64 data")
+            SeanimeCompatHelpers.getMagnetLinkFromTorrentData(b64)
+        }
+
+        quickJs.function("__tarina_gofeed_parse") { args ->
+            val xml = args.getOrNull(0)?.toString() ?: ""
+            SeanimeCompatHelpers.parseFeedToJson(xml)
+        }
+
+        quickJs.asyncFunction("__tarina_cdp_new_browser") { args ->
+            val bridge = browserBridge
+                ?: throw IllegalStateException("ChromeDP is not configured by this host app")
+            val opts = parseBrowserOptions(args.getOrNull(0)?.toString())
+            val session = bridge.newBrowser(opts)
+            val id = "cdp-${browserSessionSeq.incrementAndGet()}"
+            browserSessions[id] = session
+            id
+        }
+
+        quickJs.asyncFunction("__tarina_cdp_scrape") { args ->
+            val bridge = browserBridge
+                ?: throw IllegalStateException("ChromeDP is not configured by this host app")
+            val url = args.getOrNull(0)?.toString()
+                ?: throw IllegalArgumentException("ChromeDP.scrape: missing url")
+            val opts = parseBrowserOptions(args.getOrNull(1)?.toString())
+            bridge.scrape(url, opts)
+        }
+
+        quickJs.asyncFunction("__tarina_cdp_screenshot") { args ->
+            val bridge = browserBridge
+                ?: throw IllegalStateException("ChromeDP is not configured by this host app")
+            val url = args.getOrNull(0)?.toString()
+                ?: throw IllegalArgumentException("ChromeDP.screenshot: missing url")
+            val opts = parseBrowserOptions(args.getOrNull(1)?.toString())
+            java.util.Base64.getEncoder().encodeToString(bridge.screenshot(url, opts))
+        }
+
+        quickJs.asyncFunction("__tarina_cdp_evaluate") { args ->
+            val bridge = browserBridge
+                ?: throw IllegalStateException("ChromeDP is not configured by this host app")
+            val url = args.getOrNull(0)?.toString()
+                ?: throw IllegalArgumentException("ChromeDP.evaluate: missing url")
+            val jsCode = args.getOrNull(1)?.toString() ?: ""
+            val opts = parseBrowserOptions(args.getOrNull(2)?.toString())
+            bridge.evaluate(url, jsCode, opts)
+        }
+
+        quickJs.asyncFunction("__tarina_cdp_call") { args ->
+            val id = args.getOrNull(0)?.toString()
+                ?: throw IllegalArgumentException("ChromeBrowser: missing session id")
+            val method = args.getOrNull(1)?.toString()
+                ?: throw IllegalArgumentException("ChromeBrowser: missing method")
+            val arg1 = args.getOrNull(2)?.toString()
+            val arg2 = args.getOrNull(3)?.toString()
+            val session = browserSessions[id]
+                ?: throw IllegalStateException("ChromeBrowser session '$id' is closed")
+            when (method) {
+                "navigate" -> { session.navigate(arg1.orEmpty()); null }
+                "waitVisible" -> { session.waitVisible(arg1.orEmpty()); null }
+                "waitReady" -> { session.waitReady(arg1.orEmpty()); null }
+                "click" -> { session.click(arg1.orEmpty()); null }
+                "sendKeys" -> { session.sendKeys(arg1.orEmpty(), arg2.orEmpty()); null }
+                "evaluate" -> session.evaluate(arg1.orEmpty())
+                "innerHTML" -> session.innerHTML(arg1.orEmpty())
+                "outerHTML" -> session.outerHTML(arg1.orEmpty())
+                "text" -> session.text(arg1.orEmpty())
+                "attribute" -> session.attribute(arg1.orEmpty(), arg2.orEmpty())
+                "screenshot" -> java.util.Base64.getEncoder().encodeToString(session.screenshot(arg1))
+                "fullScreenshot" -> java.util.Base64.getEncoder().encodeToString(session.screenshot(null))
+                "executeCDP" -> session.executeCDP(arg1.orEmpty(), arg2)
+                "close" -> {
+                    browserSessions.remove(id)?.close()
+                    null
+                }
+                else -> throw IllegalArgumentException("Unknown ChromeBrowser method '$method'")
+            }
+        }
+    }
+
+    private fun parseBrowserOptions(rawJson: String?): SeanimeBrowserOptions {
+        if (rawJson.isNullOrBlank() || rawJson == "null" || rawJson == "undefined") {
+            return SeanimeBrowserOptions()
+        }
+        return runCatching {
+            val obj = JSONObject(rawJson)
+            SeanimeBrowserOptions(
+                timeoutSeconds = obj.optInt("timeout", 30),
+                waitSelector = obj.optString("waitSelector", "").takeIf { it.isNotBlank() && it != "null" },
+                waitDurationMs = if (obj.has("waitDuration") && !obj.isNull("waitDuration")) obj.optLong("waitDuration") else null,
+                userAgent = obj.optString("userAgent", "").takeIf { it.isNotBlank() && it != "null" },
+                headless = obj.optBoolean("headless", true)
+            )
+        }.getOrDefault(SeanimeBrowserOptions())
     }
 
     private fun hexToBytes(hex: String): ByteArray {
@@ -724,7 +919,7 @@ class SeanimeJsRuntime(
         }
     }
 
-    private fun elementToJson(el: Element): JSONObject {
+    private fun elementToJson(el: Element, docId: String? = null, idx: Int = -1): JSONObject {
         val attrs = JSONObject()
         for (attr in el.attributes()) {
             attrs.put(attr.key, attr.value)
@@ -734,6 +929,12 @@ class SeanimeJsRuntime(
             .put("outerHtml", el.outerHtml())
             .put("text", el.text())
             .put("attrs", attrs)
+            .apply {
+                if (docId != null && idx >= 0) {
+                    put("docId", docId)
+                    put("idx", idx)
+                }
+            }
     }
 
     private fun executeFetch(url: String, initJson: String?): String {
@@ -1060,6 +1261,26 @@ class SeanimeJsRuntime(
                 };
             }
 
+            function __navElements(items, op, sel, untilSel) {
+                const found = [];
+                const seen = new Set();
+                for (const item of items) {
+                    const sub = item.docId
+                        ? JSON.parse(__tarina_jsoup_nav(item.docId, item.idx, op, sel ?? null, untilSel ?? null))
+                        : (op === "find" || op === "children"
+                            ? JSON.parse(__tarina_jsoup_select(item.html, op === "children" ? (sel ? ":root > " + String(sel) : "") : String(sel)))
+                            : []);
+                    for (const s of sub) {
+                        const key = s.docId ? (s.docId + ":" + s.idx) : (s.outerHtml + ":" + found.length);
+                        if (!seen.has(key)) {
+                            seen.add(key);
+                            found.push(s);
+                        }
+                    }
+                }
+                return __wrapElements(found);
+            }
+
             function __wrapElements(items) {
                 const api = {
                     length: () => items.length,
@@ -1070,22 +1291,31 @@ class SeanimeJsRuntime(
                     first: () => __wrapElements(items.length > 0 ? [items[0]] : []),
                     last: () => __wrapElements(items.length > 0 ? [items[items.length - 1]] : []),
                     eq: (idx) => __wrapElements(items[idx] ? [items[idx]] : []),
-                    find: (sel) => {
-                        const found = [];
-                        for (const item of items) {
-                            const sub = JSON.parse(__tarina_jsoup_select(item.html, String(sel)));
-                            for (const s of sub) found.push(s);
+                    find: (sel) => __navElements(items, "find", String(sel)),
+                    children: (sel) => __navElements(items, "children", sel ? String(sel) : null),
+                    parent: (sel) => __navElements(items, "parent", sel ? String(sel) : null),
+                    parents: (sel) => __navElements(items, "parents", sel ? String(sel) : null),
+                    parentsUntil: (sel, until) => __navElements(items, "parentsUntil", sel ? String(sel) : null, until ? String(until) : null),
+                    next: (sel) => __navElements(items, "next", sel ? String(sel) : null),
+                    nextAll: (sel) => __navElements(items, "nextAll", sel ? String(sel) : null),
+                    nextUntil: (sel, until) => __navElements(items, "nextUntil", sel ? String(sel) : null, until ? String(until) : null),
+                    prev: (sel) => __navElements(items, "prev", sel ? String(sel) : null),
+                    prevAll: (sel) => __navElements(items, "prevAll", sel ? String(sel) : null),
+                    prevUntil: (sel, until) => __navElements(items, "prevUntil", sel ? String(sel) : null, until ? String(until) : null),
+                    siblings: (sel) => __navElements(items, "siblings", sel ? String(sel) : null),
+                    has: (sel) => __navElements(items, "has", String(sel)),
+                    is: (selOrFn) => {
+                        if (typeof selOrFn === "function") {
+                            return items.some((item, i) => Boolean(selOrFn(i, __wrapElements([item]))));
                         }
-                        return __wrapElements(found);
+                        return __navElements(items, "is", String(selOrFn)).length() > 0;
                     },
-                    children: (sel) => {
-                        const found = [];
-                        const q = sel ? ":root > " + String(sel) : "";
-                        for (const item of items) {
-                            const sub = JSON.parse(__tarina_jsoup_select(item.html, q));
-                            for (const s of sub) found.push(s);
+                    not: (selOrFn) => {
+                        if (typeof selOrFn === "function") {
+                            return __wrapElements(items.filter((item, i) => !selOrFn(i, __wrapElements([item]))));
                         }
-                        return __wrapElements(found);
+                        const matched = items.filter(item => __navElements([item], "is", String(selOrFn)).length() === 0);
+                        return __wrapElements(matched);
                     },
                     each: (cb) => {
                         items.forEach((item, i) => cb(i, __wrapElements([item])));
@@ -1103,12 +1333,12 @@ class SeanimeJsRuntime(
             }
 
             function LoadDoc(html) {
-                const rootHtml = String(html ?? "");
+                const docId = __tarina_jsoup_parse(String(html ?? ""));
                 return function $(selector) {
                     if (typeof selector === "object" && selector !== null && typeof selector.text === "function") {
                         return selector;
                     }
-                    const items = JSON.parse(__tarina_jsoup_select(rootHtml, String(selector)));
+                    const items = JSON.parse(__tarina_jsoup_select(docId, String(selector)));
                     return __wrapElements(items);
                 };
             }
@@ -1363,6 +1593,126 @@ class SeanimeJsRuntime(
                 };
                 return { parse };
             })();
+
+            globalThis.${'$'}isOffline = () => Boolean(__tarina_is_offline());
+            Object.defineProperty(globalThis, "__isOffline__", {
+                get: () => Boolean(__tarina_is_offline()),
+                configurable: true
+            });
+
+            globalThis.${'$'}toString = (value) => {
+                if (value === null || value === undefined) return "";
+                if (typeof value === "string") return value;
+                if (value instanceof Uint8Array) {
+                    let s = "";
+                    for (let i = 0; i < value.length; i++) s += String.fromCharCode(value[i]);
+                    try { return decodeURIComponent(escape(s)); } catch (_) { return s; }
+                }
+                if (typeof value === "object") {
+                    try { return JSON.stringify(value); } catch (_) { return String(value); }
+                }
+                return String(value);
+            };
+
+            globalThis.${'$'}toBytes = (value) => {
+                if (value instanceof Uint8Array) return value;
+                if (value instanceof ArrayBuffer) return new Uint8Array(value);
+                if (Array.isArray(value)) return new Uint8Array(value);
+                const str = value === null || value === undefined ? "" : String(value);
+                const utf8 = unescape(encodeURIComponent(str));
+                const out = new Uint8Array(utf8.length);
+                for (let i = 0; i < utf8.length; i++) out[i] = utf8.charCodeAt(i);
+                return out;
+            };
+
+            globalThis.${'$'}await = (promise) => promise;
+
+            globalThis.${'$'}clone = (value) => {
+                if (value === null || typeof value !== "object") return value;
+                try { return JSON.parse(JSON.stringify(value)); } catch (_) { return value; }
+            };
+
+            globalThis.${'$'}replace = (target, newValue) => {
+                if (target && typeof target === "object" && newValue && typeof newValue === "object") {
+                    if (Array.isArray(target) && Array.isArray(newValue)) {
+                        target.length = 0;
+                        for (let i = 0; i < newValue.length; i++) target.push(newValue[i]);
+                    } else {
+                        for (const k of Object.keys(target)) delete target[k];
+                        Object.assign(target, newValue);
+                    }
+                }
+            };
+
+            globalThis.${'$'}arrayOf = () => [];
+
+            globalThis.${'$'}unmarshalJSON = (data, dst) => {
+                const parsed = typeof data === "string" ? JSON.parse(data) : globalThis.${'$'}clone(data);
+                if (dst && typeof dst === "object" && parsed && typeof parsed === "object") {
+                    globalThis.${'$'}replace(dst, parsed);
+                }
+                return parsed;
+            };
+
+            globalThis.${'$'}torrentUtils = {
+                getMagnetLinkFromTorrentData: (b64) => __tarina_torrent_magnet(String(b64 ?? ""))
+            };
+
+            globalThis.${'$'}goFeed = {
+                parse: (xml) => JSON.parse(__tarina_gofeed_parse(String(xml ?? "")))
+            };
+
+            const __decodeBase64ToBytes = (b64) => {
+                const raw = __tarina_base64_decode(String(b64 ?? ""));
+                const out = new Uint8Array(raw.length);
+                for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+                return out;
+            };
+
+            const __tryJsonParse = (raw) => {
+                if (raw === null || raw === undefined) return raw;
+                try { return JSON.parse(raw); } catch (_) { return raw; }
+            };
+
+            class ChromeDP {
+                static async newBrowser(options) {
+                    const id = await __tarina_cdp_new_browser(options ? JSON.stringify(options) : null);
+                    return {
+                        navigate: (url) => __tarina_cdp_call(id, "navigate", String(url ?? ""), null),
+                        waitVisible: (selector) => __tarina_cdp_call(id, "waitVisible", String(selector ?? ""), null),
+                        waitReady: (selector) => __tarina_cdp_call(id, "waitReady", String(selector ?? ""), null),
+                        click: (selector) => __tarina_cdp_call(id, "click", String(selector ?? ""), null),
+                        sendKeys: (selector, keys) => __tarina_cdp_call(id, "sendKeys", String(selector ?? ""), String(keys ?? "")),
+                        evaluate: async (jsCode) => __tryJsonParse(await __tarina_cdp_call(id, "evaluate", String(jsCode ?? ""), null)),
+                        innerHTML: (selector) => __tarina_cdp_call(id, "innerHTML", String(selector ?? ""), null),
+                        outerHTML: (selector) => __tarina_cdp_call(id, "outerHTML", String(selector ?? ""), null),
+                        text: (selector) => __tarina_cdp_call(id, "text", String(selector ?? ""), null),
+                        attribute: (selector, attr) => __tarina_cdp_call(id, "attribute", String(selector ?? ""), String(attr ?? "")),
+                        screenshot: async (selector) => __decodeBase64ToBytes(await __tarina_cdp_call(id, "screenshot", selector ? String(selector) : null, null)),
+                        fullScreenshot: async () => __decodeBase64ToBytes(await __tarina_cdp_call(id, "fullScreenshot", null, null)),
+                        sleep: (ms) => __tarina_sleep(Number(ms) || 0),
+                        listenBrowser: () => {},
+                        listenTarget: () => {},
+                        executeCDP: async (method, params) => __tryJsonParse(await __tarina_cdp_call(id, "executeCDP", String(method ?? ""), params ? JSON.stringify(params) : null)),
+                        close: () => __tarina_cdp_call(id, "close", null, null)
+                    };
+                }
+
+                static scrape(url, options) {
+                    return __tarina_cdp_scrape(String(url ?? ""), options ? JSON.stringify(options) : null);
+                }
+
+                static async screenshot(url, options) {
+                    const b64 = await __tarina_cdp_screenshot(String(url ?? ""), options ? JSON.stringify(options) : null);
+                    return __decodeBase64ToBytes(b64);
+                }
+
+                static async evaluate(url, jsCode, options) {
+                    const raw = await __tarina_cdp_evaluate(String(url ?? ""), String(jsCode ?? ""), options ? JSON.stringify(options) : null);
+                    return __tryJsonParse(raw);
+                }
+            }
+            globalThis.ChromeDP = ChromeDP;
         """.trimIndent()
     }
 }
