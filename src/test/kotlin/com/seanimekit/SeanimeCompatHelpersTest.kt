@@ -205,4 +205,334 @@ class SeanimeCompatHelpersTest {
             assertEquals("Intro|Intro|3|2|2|2|true|2|3|2|2", res.first().title)
         }
     }
+
+    @Test
+    fun checkForUpdatesSupportsSemverHashAndUpdateAllBundleReplacement() = runBlocking {
+        val extRoot = java.nio.file.Files.createTempDirectory("seanime-upd-test").toFile()
+        var versionA = "1.0.0"
+        var scriptA = """
+            class Provider {
+                getSettings() { return { supportsMultiLanguage: false, supportsMultiScanlator: false }; }
+                async search() {
+                    ${'$'}store.set("k", "keep-me");
+                    return [{ id: "1", title: "A-v1" }];
+                }
+            }
+        """.trimIndent()
+        var versionB = "1.0.0"
+        var scriptB = """
+            class Provider {
+                getSettings() { return { supportsMultiLanguage: false, supportsMultiScanlator: false }; }
+                async search() { return [{ id: "2", title: "B-v1" }]; }
+            }
+        """.trimIndent()
+
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val port = server.address.port
+        server.createContext("/repo.json") { ex ->
+            val body = """
+                [
+                  {
+                    "id": "ext-a", "name": "Ext A", "version": "$versionA",
+                    "lang": "en", "type": "manga-provider", "language": "javascript",
+                    "manifestURI": "http://127.0.0.1:$port/a.json",
+                    "payloadURI": "http://127.0.0.1:$port/a.js"
+                  },
+                  {
+                    "id": "ext-b", "name": "Ext B", "version": "$versionB",
+                    "lang": "en", "type": "manga-provider", "language": "javascript",
+                    "manifestURI": "http://127.0.0.1:$port/b.json",
+                    "payloadURI": "http://127.0.0.1:$port/b.js"
+                  }
+                ]
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/a.js") { ex ->
+            val b = scriptA.toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(200, b.size.toLong())
+            ex.responseBody.use { it.write(b) }
+        }
+        server.createContext("/b.js") { ex ->
+            val b = scriptB.toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(200, b.size.toLong())
+            ex.responseBody.use { it.write(b) }
+        }
+        server.start()
+
+        try {
+            SeanimeKitManager(extRoot).use { manager ->
+                val repoUrl = "http://127.0.0.1:$port/repo.json"
+                val remoteList = SeanimeRepoParser.fetchExtensionsOrThrow(repoUrl)
+                val instA = manager.installFromRemote(remoteList.first { it.id == "ext-a" })
+                val instB = manager.installFromRemote(remoteList.first { it.id == "ext-b" })
+
+                // Populate $store on ext-a and warm runtime cache
+                assertEquals("A-v1", manager.getOrLoadSource(instA).search("q").first().title)
+
+                // 1. SemVer bump on ext-a, hotfix (same version, new hash) on ext-b
+                versionA = "1.2.0"
+                scriptA = """
+                    class Provider {
+                        getSettings() { return { supportsMultiLanguage: false, supportsMultiScanlator: false }; }
+                        async search() { return [{ id: "1", title: "A-v2:" + ${'$'}store.get("k") }]; }
+                    }
+                """.trimIndent()
+                scriptB = """
+                    class Provider {
+                        getSettings() { return { supportsMultiLanguage: false, supportsMultiScanlator: false }; }
+                        async search() { return [{ id: "2", title: "B-hotfix" }]; }
+                    }
+                """.trimIndent()
+
+                val semverOnly = manager.checkForUpdates(repoUrl, listOf(instA, instB), checkPayloadHash = false)
+                assertEquals(1, semverOnly.size)
+                assertEquals(SeanimeUpdateReason.NEWER_VERSION, semverOnly.first().reason)
+
+                val withHash = manager.checkForUpdates(repoUrl, listOf(instA, instB), checkPayloadHash = true)
+                assertEquals(2, withHash.size)
+                assertEquals(SeanimeUpdateReason.CONTENT_CHANGED, withHash.first { it.installed.manifest.id == "ext-b" }.reason)
+
+                // 2. Apply all updates and verify bundle replacement + $store preservation + runtime eviction
+                val updated = manager.updateAll(repoUrl, checkPayloadHash = true)
+                assertEquals(2, updated.size)
+
+                val newA = manager.listInstalled().first { it.manifest.id == "ext-a" }
+                val newB = manager.listInstalled().first { it.manifest.id == "ext-b" }
+                assertEquals("1.2.0", newA.manifest.version)
+                assertEquals("A-v2:keep-me", manager.getOrLoadSource(newA).search("q").first().title)
+                assertEquals("B-hotfix", manager.getOrLoadSource(newB).search("q").first().title)
+
+                // 3. No further updates remain
+                assertTrue(manager.checkForUpdates(repoUrl, checkPayloadHash = true).isEmpty())
+            }
+        } finally {
+            server.stop(0)
+            extRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun multiRepoUpdatesSemverConstraintEtagCacheAndPartialFailuresWork() = runBlocking {
+        SeanimeRepoParser.clearRepositoryCache()
+        val extRoot = java.nio.file.Files.createTempDirectory("seanime-multi-upd").toFile()
+        var etagHits = 0
+        var sentIfNoneMatch: String? = null
+
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val port = server.address.port
+
+        server.createContext("/repo1.json") { ex ->
+            val inm = ex.requestHeaders.getFirst("If-None-Match")
+            if (inm == "\"v1-etag\"") {
+                sentIfNoneMatch = inm
+                etagHits++
+                ex.sendResponseHeaders(304, -1)
+                ex.close()
+                return@createContext
+            }
+            val body = """
+                [
+                  {
+                    "id": "ext-1", "name": "Ext 1", "version": "1.1.0",
+                    "lang": "en", "type": "manga-provider", "language": "javascript",
+                    "manifestURI": "http://127.0.0.1:$port/m1.json",
+                    "payloadURI": "http://127.0.0.1:$port/ok.js"
+                  },
+                  {
+                    "id": "ext-2", "name": "Ext 2", "version": "2.0.0",
+                    "lang": "en", "type": "manga-provider", "language": "javascript",
+                    "manifestURI": "http://127.0.0.1:$port/m2.json",
+                    "payloadURI": "http://127.0.0.1:$port/missing.js"
+                  }
+                ]
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("ETag", "\"v1-etag\"")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/repo2.json") { ex ->
+            val body = """
+                [
+                  {
+                    "id": "ext-1", "name": "Ext 1", "version": "1.5.0",
+                    "semverConstraint": ">=3.0.0",
+                    "lang": "en", "type": "manga-provider", "language": "javascript",
+                    "manifestURI": "http://127.0.0.1:$port/m1b.json",
+                    "payloadURI": "http://127.0.0.1:$port/ok15.js"
+                  },
+                  {
+                    "id": "ext-1", "name": "Ext 1", "version": "2.0.0",
+                    "semverConstraint": ">=4.0.0",
+                    "lang": "en", "type": "manga-provider", "language": "javascript",
+                    "manifestURI": "http://127.0.0.1:$port/m1c.json",
+                    "payloadURI": "http://127.0.0.1:$port/ok15.js"
+                  }
+                ]
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/ok.js") { ex ->
+            val b = "class Provider { getSettings() { return {}; } }".toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(200, b.size.toLong())
+            ex.responseBody.use { it.write(b) }
+        }
+        server.createContext("/ok15.js") { ex ->
+            val b = "class Provider { getSettings() { return { supportsMultiLanguage: true }; } }".toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(200, b.size.toLong())
+            ex.responseBody.use { it.write(b) }
+        }
+        server.createContext("/missing.js") { ex ->
+            ex.sendResponseHeaders(404, -1)
+            ex.close()
+        }
+        server.start()
+
+        try {
+            SeanimeKitManager(extRoot).use { manager ->
+                val m1 = SeanimeManifest(id = "ext-1", name = "Ext 1", version = "1.0.0", lang = "en", type = "manga-provider")
+                val m2 = SeanimeManifest(id = "ext-2", name = "Ext 2", version = "1.0.0", lang = "en", type = "manga-provider")
+                manager.installExtension(m1, "class Provider {}")
+                manager.installExtension(m2, "class Provider {}")
+
+                val repo1 = "http://127.0.0.1:$port/repo1.json"
+                val repo2 = "http://127.0.0.1:$port/repo2.json"
+                val deadRepo = "http://127.0.0.1:1/unreachable.json"
+
+                // 1. Multi-repo + appVersion="3.5.0" picks 1.5.0 from repo2 (skips >=4.0.0) and tolerates deadRepo
+                val updates = manager.checkForUpdates(
+                    repoUrls = listOf(deadRepo, repo1, repo2),
+                    appVersion = "3.5.0"
+                )
+                assertEquals(2, updates.size)
+                val u1 = updates.first { it.installed.manifest.id == "ext-1" }
+                assertEquals("1.5.0", u1.remote.version)
+                assertEquals(repo2, u1.repoUrl)
+                assertTrue(u1.isCompatible)
+
+                // 2. Second fetch of repo1 hits ETag 304 cache
+                val cachedList = SeanimeRepoParser.fetchExtensionsOrThrow(repo1)
+                assertEquals(2, cachedList.size)
+                assertEquals(1, etagHits)
+                assertEquals("\"v1-etag\"", sentIfNoneMatch)
+
+                // 3. Batch update returns Success for ext-1 and Failure for ext-2 (404) without aborting
+                val batchResults = manager.updateExtensions(updates)
+                assertEquals(2, batchResults.size)
+                assertTrue(batchResults.any { it is SeanimeUpdateResult.Success && it.installed.manifest.id == "ext-1" && it.installed.manifest.version == "1.5.0" })
+                assertTrue(batchResults.any { it is SeanimeUpdateResult.Failure && it.update.installed.manifest.id == "ext-2" })
+            }
+        } finally {
+            SeanimeRepoParser.clearRepositoryCache()
+            server.stop(0)
+            extRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun forceRefreshFetchRepositoriesBreakingFilterAndRollbackWork() = runBlocking {
+        SeanimeRepoParser.clearRepositoryCache()
+        val extRoot = java.nio.file.Files.createTempDirectory("seanime-rb-test").toFile()
+        var etag304Count = 0
+        var repoCalls = 0
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val port = server.address.port
+
+        server.createContext("/repoA.json") { ex ->
+            repoCalls++
+            val inm = ex.requestHeaders.getFirst("If-None-Match")
+            if (inm == "\"etag-a\"") {
+                etag304Count++
+                ex.sendResponseHeaders(304, -1)
+                ex.close()
+                return@createContext
+            }
+            val body = """
+                [
+                  {
+                    "id": "ext-major", "name": "Major Ext", "version": "2.0.0",
+                    "lang": "en", "type": "manga-provider", "language": "javascript",
+                    "manifestURI": "http://127.0.0.1:$port/m1.json",
+                    "payloadURI": "http://127.0.0.1:$port/v2.js"
+                  }
+                ]
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("ETag", "\"etag-a\"")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/repoB.json") { ex ->
+            val body = """
+                [
+                  {
+                    "id": "ext-minor", "name": "Minor Ext", "version": "1.2.0",
+                    "lang": "en", "type": "manga-provider", "language": "javascript",
+                    "manifestURI": "http://127.0.0.1:$port/m2.json",
+                    "payloadURI": "http://127.0.0.1:$port/v12.js"
+                  }
+                ]
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/v2.js") { ex ->
+            val b = "class Provider { getSettings() { return {}; } async search() { return [{ id: '2', title: 'v2' }]; } }".toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(200, b.size.toLong())
+            ex.responseBody.use { it.write(b) }
+        }
+        server.createContext("/v12.js") { ex ->
+            val b = "class Provider { getSettings() { return {}; } async search() { return [{ id: '12', title: 'v12' }]; } }".toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(200, b.size.toLong())
+            ex.responseBody.use { it.write(b) }
+        }
+        server.start()
+
+        try {
+            val repoA = "http://127.0.0.1:$port/repoA.json"
+            val repoB = "http://127.0.0.1:$port/repoB.json"
+
+            // 1. fetchRepositories + forceRefresh bypasses ETag 304
+            val merged1 = SeanimeRepoParser.fetchRepositories(listOf(repoA, repoB))
+            assertEquals(2, merged1.size)
+            SeanimeRepoParser.fetchRepositories(listOf(repoA), forceRefresh = false)
+            assertEquals(1, etag304Count)
+            SeanimeRepoParser.fetchRepositories(listOf(repoA), forceRefresh = true)
+            assertEquals(1, etag304Count) // forceRefresh did not send If-None-Match
+
+            // 2. Breaking change detection + includeBreaking = false + reversible rollback
+            SeanimeKitManager(extRoot).use { manager ->
+                manager.installExtension(
+                    SeanimeManifest(id = "ext-major", name = "Major Ext", version = "1.0.0", lang = "en", type = "manga-provider"),
+                    "class Provider { getSettings() { return {}; } async search() { return [{ id: '1', title: 'v1' }]; } }"
+                )
+                manager.installExtension(
+                    SeanimeManifest(id = "ext-minor", name = "Minor Ext", version = "1.0.0", lang = "en", type = "manga-provider"),
+                    "class Provider { getSettings() { return {}; } async search() { return [{ id: '1', title: 'v1' }]; } }"
+                )
+
+                val updates = manager.checkForUpdates(listOf(repoA, repoB))
+                assertEquals(2, updates.size)
+                assertTrue(updates.first { it.installed.manifest.id == "ext-major" }.isBreakingChange)
+                assertFalse(updates.first { it.installed.manifest.id == "ext-minor" }.isBreakingChange)
+
+                val nonBreakingOnly = manager.updateAllWithResults(listOf(repoA, repoB), includeBreaking = false)
+                assertEquals(1, nonBreakingOnly.size)
+                assertTrue(nonBreakingOnly.first() is SeanimeUpdateResult.Success)
+
+                // Minor updated to 1.2.0 and can roll back to 1.0.0 (and back forward to 1.2.0)
+                assertTrue(manager.canRollback("ext-minor"))
+                val rolledBack = manager.rollback("ext-minor")
+                assertEquals("1.0.0", rolledBack.manifest.version)
+                assertTrue(manager.canRollback("ext-minor"))
+                val rolledForward = manager.rollback("ext-minor")
+                assertEquals("1.2.0", rolledForward.manifest.version)
+            }
+        } finally {
+            SeanimeRepoParser.clearRepositoryCache()
+            server.stop(0)
+            extRoot.deleteRecursively()
+        }
+    }
 }

@@ -209,13 +209,39 @@ data class SeanimeRemoteExtension(
     )
 }
 
+enum class SeanimeUpdateReason {
+    NEWER_VERSION,
+    CONTENT_CHANGED
+}
+
 /**
  * Represents an available update for an installed Seanime extension.
  */
 data class SeanimeExtensionUpdate(
     val installed: InstalledSeanimeExtension,
-    val remote: SeanimeRemoteExtension
+    val remote: SeanimeRemoteExtension,
+    val reason: SeanimeUpdateReason = SeanimeUpdateReason.NEWER_VERSION,
+    val remoteHash: String? = null,
+    val repoUrl: String? = null,
+    val isCompatible: Boolean = true,
+    val isBreakingChange: Boolean = false,
+    internal val prefetchedScript: String? = null
 )
+
+/**
+ * Per-item outcome when applying batch extension updates.
+ */
+sealed class SeanimeUpdateResult {
+    data class Success(
+        val update: SeanimeExtensionUpdate,
+        val installed: InstalledSeanimeExtension
+    ) : SeanimeUpdateResult()
+
+    data class Failure(
+        val update: SeanimeExtensionUpdate,
+        val error: Throwable
+    ) : SeanimeUpdateResult()
+}
 
 enum class SeanimeInvalidReason {
     INVALID_MANIFEST,

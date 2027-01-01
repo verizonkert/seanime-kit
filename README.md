@@ -14,7 +14,7 @@ A standalone, headless Kotlin/JVM library for running Seanime-compatible JavaScr
 *(Desktop UI `plugin` entries are skipped by design.)*
 
 ### 2. Marketplace, Filtering, Sorting & Capabilities
-- **Repository Parser (`SeanimeRepoParser`)**: Supports both `payloadURI` and `manifestURI`-only marketplace feeds, `tags`, `permissions`, `userConfig`, `isNSFW`, and throwing (`...OrThrow`) vs non-throwing fetch APIs.
+- **Repository Parser (`SeanimeRepoParser`)**: Supports both `payloadURI` and `manifestURI`-only marketplace feeds, HTTP `ETag` / `Last-Modified` (`304 Not Modified`) caching (`clearRepositoryCache()`, `forceRefresh`), `fetchRepositories()` multi-repo merging, automatic transient `IOException` retries, `10 MiB` response cap, `tags`, `permissions`, `userConfig`, `isNSFW`, and throwing (`...OrThrow`) vs non-throwing fetch APIs.
 - **Catalog Filter & Sort**: Filter by `types`, `languages` (with `includeMultiLanguage`), `tags`, `scriptLanguages`, `excludeNsfw`/`nsfwOnly`, `author`, `query`, `requiresConfig`; sort by `NAME`, `LANGUAGE`, `TYPE`, `AUTHOR`, or SemVer `VERSION`; extract case-normalized facets (`availableLanguages`, `availableTags`, `availableTypes`).
 - **Unified Capabilities (`getCapabilities()`)**: Combines manifest flags with provider `getSettings(strict = true)` (`supportsMultiLanguage`, `supportsMultiScanlator`, `episodeServers`, `supportsDub`, `canSmartSearch`, `smartSearchFilters`, `supportsAdult`, `supportsAnime`, `supportsManga`, `settingsError`).
 - **Result Helpers**: Chapter filter/sort (`SeanimeChapterSort.CHAPTER`, `INDEX`, `UPDATED_AT`, `RATING`) and torrent filter/sort (`SeanimeTorrentFilter`, `SeanimeTorrentSort`), keeping missing values last in both directions.
@@ -25,7 +25,7 @@ A standalone, headless Kotlin/JVM library for running Seanime-compatible JavaScr
 - **Seanime Host Shims**: `fetch()` (OkHttp, domain-migration redirect preservation, `maxResponseBytes` cap, optional `urlFilter`), `LoadDoc()` (Jsoup Cheerio-style selector), `CryptoJS` (`MD5`, `SHA1/256/512`, `HmacSHA256/512`, `AES`), `$store`, `$getUserPreference`, `{{placeholder}}` substitution with `userConfig` defaults, `$scannerUtils`, `$habari.parse`, `URL`, `URLSearchParams`, `FormData`, `Buffer`, and `$sleep`.
 
 ### 4. Extension Lifecycle & Manga Enrichment
-- **Extension Manager (`SeanimeKitManager : Closeable`)**: Staged installs with backup/rollback and `$store` preservation, startup recovery for leftover temp folders, sanitized-ID collision detection, enable/disable (`disabled.json`), validation, selective reload, SemVer update checks (`checkForUpdates`), and `onPersistenceError` reporting.
+- **Extension Manager (`SeanimeKitManager : Closeable`)**: Staged installs with backup/rollback and `$store` preservation, reversible post-install rollback (`canRollback`, `rollback`), startup recovery for leftover temp folders, sanitized-ID collision detection, enable/disable (`disabled.json`), validation, selective reload, single & multi-repo SemVer + SHA-256 hash update checks (`checkForUpdates`, `appVersion` / `semverConstraint` filtering, `isBreakingChange`), per-item batch results (`updateExtensions`, `updateAllWithResults`, `includeBreaking`), and `onPersistenceError` reporting.
 - **Automatic Manga Enrichment (`AniListMetadataEnricher`)**: Fills missing `description`, `genres`, `status`, `author`, `artist`, `rating`, and fallback cover images via AniList's public GraphQL API with **no user login required**.
 
 ### 5. Optional AniList Discovery & Metadata Module (`seanime-kit-anilist`)
@@ -38,8 +38,8 @@ A standalone, headless Kotlin/JVM library for running Seanime-compatible JavaScr
 
 | Module | Artifact | Description |
 | :--- | :--- | :--- |
-| **`:` (root)** | `com.github.verizonkert:seanime-kit:0.3.1` | Headless-only extension engine (QuickJS runtime, repo parser, manager, providers, filter/sort). |
-| **`:anilist`** | `com.github.verizonkert:seanime-kit-anilist:0.3.1` | Optional headless AniList metadata & source-matching client (includes `seanime-kit` via `api`). |
+| **`:` (root)** | `com.github.verizonkert:seanime-kit:0.3.2` | Headless-only extension engine (QuickJS runtime, repo parser, manager, providers, filter/sort). |
+| **`:anilist`** | `com.github.verizonkert:seanime-kit-anilist:0.3.2` | Optional headless AniList metadata & source-matching client (includes `seanime-kit` via `api`). |
 
 ## Installation
 
@@ -57,10 +57,10 @@ Add **one** of the dependencies depending on your app:
 ```kotlin
 dependencies {
     // Option 1: Headless extension engine only (bring your own metadata + UI)
-    implementation("com.github.verizonkert:seanime-kit:0.3.1")
+    implementation("com.github.verizonkert:seanime-kit:0.3.2")
 
     // Option 2: Headless extension engine + AniList metadata client (bring your own custom UI)
-    // implementation("com.github.verizonkert:seanime-kit-anilist:0.3.1")
+    // implementation("com.github.verizonkert:seanime-kit-anilist:0.3.2")
 }
 ```
 
@@ -68,7 +68,7 @@ dependencies {
 ```bash
 ./gradlew publishToMavenLocal
 ```
-Then add `mavenLocal()` to repositories and depend on `com.github.verizonkert:seanime-kit:0.3.1` or `com.github.verizonkert:seanime-kit-anilist:0.3.1`.
+Then add `mavenLocal()` to repositories and depend on `com.github.verizonkert:seanime-kit:0.3.2` or `com.github.verizonkert:seanime-kit-anilist:0.3.2`.
 
 ## Quick Usage
 

@@ -31,6 +31,7 @@ class SeanimeKitManager(
     private val manifestFile = "manifest.json"
     private val scriptFile = "provider.js"
     private val storeFile = "store.json"
+    private val rollbackDirName = ".rollback"
     private val disabledFile = File(extensionsRoot, "disabled.json")
     private val fsLock = Any()
     private val activeTempDirs = ConcurrentHashMap.newKeySet<String>()
@@ -135,6 +136,13 @@ class SeanimeKitManager(
                             existingStore.copyTo(File(stagingDir, storeFile), overwrite = true)
                         }
                     }
+                    val existingScript = File(extDir, scriptFile)
+                    if (existingManifestFile.isFile && existingScript.isFile) {
+                        val rbDir = File(stagingDir, rollbackDirName)
+                        rbDir.mkdirs()
+                        existingManifestFile.copyTo(File(rbDir, manifestFile), overwrite = true)
+                        existingScript.copyTo(File(rbDir, scriptFile), overwrite = true)
+                    }
                     moveDir(extDir, backupDir)
                 }
                 try {
@@ -181,36 +189,47 @@ class SeanimeKitManager(
      * Rejects unsupported types such as desktop UI `plugin`.
      */
     suspend fun installFromRemote(
-        remote: SeanimeRemoteExtension
+        remote: SeanimeRemoteExtension,
+        preserveStore: Boolean = true
     ): InstalledSeanimeExtension = withContext(Dispatchers.IO) {
+        val (resolvedRemote, script) = resolveRemoteBundle(remote)
+        installExtension(resolvedRemote.toManifest(), script, preserveStore = preserveStore)
+    }
+
+    private suspend fun resolveRemoteBundle(
+        remote: SeanimeRemoteExtension
+    ): Pair<SeanimeRemoteExtension, String> {
         require(remote.type.lowercase() in SeanimeRepoParser.SUPPORTED_TYPES) {
             "Unsupported extension type '${remote.type}' (supported: ${SeanimeRepoParser.SUPPORTED_TYPES.joinToString()})"
         }
-        if (remote.payloadInline == null && remote.payloadUri == null && remote.manifestUri.isNotBlank()) {
-            return@withContext installFromManifestUrl(remote.manifestUri)
+        var current = remote
+        if (current.payloadInline == null && current.payloadUri == null && current.manifestUri.isNotBlank()) {
+            val raw = SeanimeRepoParser.httpGetSuspend(current.manifestUri)
+                ?: error("Failed to download manifest from ${current.manifestUri}")
+            current = SeanimeRepoParser.parseMarketplace(raw, SeanimeRepoParser.SUPPORTED_TYPES).firstOrNull()
+                ?: error("No supported provider found at ${current.manifestUri}")
         }
-        val resolvedRemote = if (remote.userConfig == null && remote.manifestUri.isNotBlank()) {
+        val resolvedRemote = if (current.userConfig == null && current.manifestUri.isNotBlank()) {
             val fullManifest = runCatching {
-                SeanimeRepoParser.httpGetSuspend(remote.manifestUri)
+                SeanimeRepoParser.httpGetSuspend(current.manifestUri)
                     ?.let { SeanimeRepoParser.parseMarketplace(it, SeanimeRepoParser.SUPPORTED_TYPES).firstOrNull() }
             }.getOrNull()
             if (fullManifest != null) {
-                remote.copy(
-                    userConfig = fullManifest.userConfig ?: remote.userConfig,
-                    permissions = fullManifest.permissions.ifEmpty { remote.permissions },
-                    semverConstraint = fullManifest.semverConstraint ?: remote.semverConstraint
+                current.copy(
+                    userConfig = fullManifest.userConfig ?: current.userConfig,
+                    permissions = fullManifest.permissions.ifEmpty { current.permissions },
+                    semverConstraint = fullManifest.semverConstraint ?: current.semverConstraint
                 )
             } else {
-                remote
+                current
             }
         } else {
-            remote
+            current
         }
         val script = resolvedRemote.payloadInline
             ?: resolvedRemote.payloadUri?.let { SeanimeRepoParser.httpGetSuspend(it) }
             ?: error("Missing payloadURI and inline payload for '${resolvedRemote.id}'")
-
-        installExtension(resolvedRemote.toManifest(), script)
+        return resolvedRemote to script
     }
 
     /**
@@ -433,36 +452,317 @@ class SeanimeKitManager(
     }
 
     /**
-     * Checks [repoUrl] (a Seanime Marketplace JSON) for newer versions of any installed extensions.
+     * Returns `true` if a previous version of extension [id] is saved on disk for rollback.
+     */
+    fun canRollback(id: String): Boolean {
+        val safeId = id.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val rbDir = File(File(extensionsRoot, safeId), rollbackDirName)
+        return File(rbDir, manifestFile).isFile && File(rbDir, scriptFile).isFile
+    }
+
+    /**
+     * Restores the previously installed version of extension [id] (swapping current and previous
+     * bundles so rollback is reversible).
+     */
+    suspend fun rollback(id: String, preserveStore: Boolean = true): InstalledSeanimeExtension {
+        val safeId = id.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val extDir = File(extensionsRoot, safeId)
+        val rbDir = File(extDir, rollbackDirName)
+        val rbManifestFile = File(rbDir, manifestFile)
+        val rbScriptFile = File(rbDir, scriptFile)
+        require(rbManifestFile.isFile && rbScriptFile.isFile) {
+            "No previous version available to roll back '$id'"
+        }
+
+        val targetManifest = json.decodeFromString<SeanimeManifest>(rbManifestFile.readText(Charsets.UTF_8))
+        val targetScript = rbScriptFile.readText(Charsets.UTF_8)
+        return installExtension(targetManifest, targetScript, preserveStore = preserveStore)
+    }
+
+    /**
+     * Checks [repoUrl] (a Seanime Marketplace JSON) for newer versions of all installed extensions.
+     *
+     * When [checkPayloadHash] is `true`, extensions with the same version are also checked by
+     * comparing SHA-256 hashes of the local `provider.js` and remote payload.
+     * When [appVersion] is provided, remote entries with an incompatible `semverConstraint` are skipped.
      */
     suspend fun checkForUpdates(
         repoUrl: String,
-        allowedTypes: Set<String> = SeanimeRepoParser.SUPPORTED_TYPES
+        allowedTypes: Set<String> = SeanimeRepoParser.SUPPORTED_TYPES,
+        checkPayloadHash: Boolean = false,
+        appVersion: String? = null,
+        forceRefresh: Boolean = false
+    ): List<SeanimeExtensionUpdate> = checkForUpdates(
+        repoUrls = listOf(repoUrl),
+        installedExtensions = listInstalled(),
+        allowedTypes = allowedTypes,
+        checkPayloadHash = checkPayloadHash,
+        appVersion = appVersion,
+        forceRefresh = forceRefresh
+    )
+
+    /**
+     * Checks [repoUrl] for updates against an explicit list of [installedExtensions],
+     * comparing SemVer versions and (when [checkPayloadHash] is `true`) payload SHA-256 hashes.
+     */
+    suspend fun checkForUpdates(
+        repoUrl: String,
+        installedExtensions: List<InstalledSeanimeExtension>,
+        allowedTypes: Set<String> = SeanimeRepoParser.SUPPORTED_TYPES,
+        checkPayloadHash: Boolean = false,
+        appVersion: String? = null,
+        forceRefresh: Boolean = false
+    ): List<SeanimeExtensionUpdate> = checkForUpdates(
+        repoUrls = listOf(repoUrl),
+        installedExtensions = installedExtensions,
+        allowedTypes = allowedTypes,
+        checkPayloadHash = checkPayloadHash,
+        appVersion = appVersion,
+        forceRefresh = forceRefresh
+    )
+
+    /**
+     * Checks multiple [repoUrls] for updates against [installedExtensions], picking the highest
+     * compatible version per extension ID across all reachable repositories.
+     */
+    suspend fun checkForUpdates(
+        repoUrls: List<String>,
+        installedExtensions: List<InstalledSeanimeExtension> = listInstalled(),
+        allowedTypes: Set<String> = SeanimeRepoParser.SUPPORTED_TYPES,
+        checkPayloadHash: Boolean = false,
+        appVersion: String? = null,
+        forceRefresh: Boolean = false
     ): List<SeanimeExtensionUpdate> {
-        val installed = listInstalled()
-        if (installed.isEmpty()) return emptyList()
-        val remoteById = mutableMapOf<String, SeanimeRemoteExtension>()
-        for (item in SeanimeRepoParser.fetchExtensionsOrThrow(repoUrl, allowedTypes)) {
-            val existing = remoteById[item.id]
-            if (existing == null || isNewerVersion(item.version, existing.version)) {
-                remoteById[item.id] = item
+        if (installedExtensions.isEmpty() || repoUrls.isEmpty()) return emptyList()
+
+        val remoteById = mutableMapOf<String, Pair<String, SeanimeRemoteExtension>>()
+        var succeededRepos = 0
+        var lastError: Throwable? = null
+
+        for (url in repoUrls) {
+            val items = try {
+                SeanimeRepoParser.fetchExtensionsOrThrow(url, allowedTypes, forceRefresh = forceRefresh)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                lastError = t
+                if (repoUrls.size == 1) throw t
+                continue
+            }
+            succeededRepos++
+            for (item in items) {
+                if (appVersion != null && !isSemverCompatible(appVersion, item.semverConstraint)) {
+                    continue
+                }
+                val existing = remoteById[item.id]?.second
+                if (existing == null || isNewerVersion(item.version, existing.version)) {
+                    remoteById[item.id] = url to item
+                }
             }
         }
-        return installed.mapNotNull { ext ->
-            val remote = remoteById[ext.manifest.id] ?: return@mapNotNull null
+        if (succeededRepos == 0 && lastError != null) {
+            throw lastError
+        }
+
+        val updates = mutableListOf<SeanimeExtensionUpdate>()
+        for (ext in installedExtensions) {
+            val (sourceRepoUrl, remote) = remoteById[ext.manifest.id] ?: continue
+            val compatible = appVersion == null || isSemverCompatible(appVersion, remote.semverConstraint)
+            val breaking = isMajorBump(remote.version, ext.manifest.version)
             if (isNewerVersion(remote.version, ext.manifest.version)) {
-                SeanimeExtensionUpdate(ext, remote)
-            } else {
-                null
+                updates.add(
+                    SeanimeExtensionUpdate(
+                        installed = ext,
+                        remote = remote,
+                        reason = SeanimeUpdateReason.NEWER_VERSION,
+                        repoUrl = sourceRepoUrl,
+                        isCompatible = compatible,
+                        isBreakingChange = breaking
+                    )
+                )
+            } else if (checkPayloadHash && !isNewerVersion(ext.manifest.version, remote.version)) {
+                val bundle = runCatching { resolveRemoteBundle(remote) }.getOrNull() ?: continue
+                val (resolvedRemote, remoteScript) = bundle
+                val localHash = sha256Hex(ext.scriptContent)
+                val remoteHash = sha256Hex(remoteScript)
+                if (localHash != remoteHash) {
+                    updates.add(
+                        SeanimeExtensionUpdate(
+                            installed = ext,
+                            remote = resolvedRemote,
+                            reason = SeanimeUpdateReason.CONTENT_CHANGED,
+                            remoteHash = remoteHash,
+                            repoUrl = sourceRepoUrl,
+                            isCompatible = compatible,
+                            isBreakingChange = breaking,
+                            prefetchedScript = remoteScript
+                        )
+                    )
+                }
             }
+        }
+        return updates
+    }
+
+    /**
+     * Downloads and applies a [SeanimeExtensionUpdate], replacing the cached bundle on disk,
+     * preserving `$store` data when [preserveStore] is `true`, and evicting the old runtime.
+     */
+    suspend fun updateExtension(
+        update: SeanimeExtensionUpdate,
+        preserveStore: Boolean = true
+    ): InstalledSeanimeExtension {
+        val prefetched = update.prefetchedScript
+        return if (prefetched != null) {
+            installExtension(update.remote.toManifest(), prefetched, preserveStore = preserveStore)
+        } else {
+            installFromRemote(update.remote, preserveStore = preserveStore)
         }
     }
 
     /**
-     * Downloads and applies a [SeanimeExtensionUpdate].
+     * Applies [updates] and returns per-item [SeanimeUpdateResult.Success] / [SeanimeUpdateResult.Failure]
+     * outcomes without aborting the batch if a single extension fails.
+     *
+     * Set [includeBreaking] to `false` to skip updates flagged with `isBreakingChange = true`.
      */
-    suspend fun updateExtension(update: SeanimeExtensionUpdate): InstalledSeanimeExtension =
-        installFromRemote(update.remote)
+    suspend fun updateExtensions(
+        updates: List<SeanimeExtensionUpdate>,
+        preserveStore: Boolean = true,
+        includeBreaking: Boolean = true
+    ): List<SeanimeUpdateResult> {
+        val results = mutableListOf<SeanimeUpdateResult>()
+        for (update in updates) {
+            if (!includeBreaking && update.isBreakingChange) continue
+            try {
+                val installed = updateExtension(update, preserveStore = preserveStore)
+                results.add(SeanimeUpdateResult.Success(update, installed))
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                results.add(SeanimeUpdateResult.Failure(update, t))
+            }
+        }
+        return results
+    }
+
+    /**
+     * Checks [repoUrl] for updates and applies every available update in one call,
+     * returning the updated [InstalledSeanimeExtension] bundles.
+     */
+    suspend fun updateAll(
+        repoUrl: String,
+        allowedTypes: Set<String> = SeanimeRepoParser.SUPPORTED_TYPES,
+        checkPayloadHash: Boolean = false,
+        preserveStore: Boolean = true,
+        appVersion: String? = null,
+        includeBreaking: Boolean = true,
+        forceRefresh: Boolean = false
+    ): List<InstalledSeanimeExtension> {
+        val updates = checkForUpdates(
+            repoUrl = repoUrl,
+            allowedTypes = allowedTypes,
+            checkPayloadHash = checkPayloadHash,
+            appVersion = appVersion,
+            forceRefresh = forceRefresh
+        ).filter { includeBreaking || !it.isBreakingChange }
+        return updates.map { updateExtension(it, preserveStore = preserveStore) }
+    }
+
+    /**
+     * Checks [repoUrls] for updates and applies each one, returning per-item
+     * [SeanimeUpdateResult.Success] / [SeanimeUpdateResult.Failure] results.
+     */
+    suspend fun updateAllWithResults(
+        repoUrls: List<String>,
+        allowedTypes: Set<String> = SeanimeRepoParser.SUPPORTED_TYPES,
+        checkPayloadHash: Boolean = false,
+        preserveStore: Boolean = true,
+        appVersion: String? = null,
+        includeBreaking: Boolean = true,
+        forceRefresh: Boolean = false
+    ): List<SeanimeUpdateResult> {
+        val updates = checkForUpdates(
+            repoUrls = repoUrls,
+            allowedTypes = allowedTypes,
+            checkPayloadHash = checkPayloadHash,
+            appVersion = appVersion,
+            forceRefresh = forceRefresh
+        )
+        return updateExtensions(updates, preserveStore = preserveStore, includeBreaking = includeBreaking)
+    }
+
+    suspend fun updateAllWithResults(
+        repoUrl: String,
+        allowedTypes: Set<String> = SeanimeRepoParser.SUPPORTED_TYPES,
+        checkPayloadHash: Boolean = false,
+        preserveStore: Boolean = true,
+        appVersion: String? = null,
+        includeBreaking: Boolean = true,
+        forceRefresh: Boolean = false
+    ): List<SeanimeUpdateResult> = updateAllWithResults(
+        repoUrls = listOf(repoUrl),
+        allowedTypes = allowedTypes,
+        checkPayloadHash = checkPayloadHash,
+        preserveStore = preserveStore,
+        appVersion = appVersion,
+        includeBreaking = includeBreaking,
+        forceRefresh = forceRefresh
+    )
+
+    private fun isMajorBump(remoteVersion: String, localVersion: String): Boolean {
+        val r = parseSemverCore(remoteVersion) ?: return false
+        val l = parseSemverCore(localVersion) ?: return false
+        return r.first > l.first
+    }
+
+    internal fun isSemverCompatible(appVersion: String, constraint: String?): Boolean {
+        val raw = constraint?.trim().orEmpty()
+        if (raw.isEmpty() || raw == "*") return true
+        val app = parseSemverCore(appVersion) ?: return true
+
+        val clauses = raw.split(Regex("[,\\s]+")).filter { it.isNotBlank() }
+        for (clause in clauses) {
+            val ok = when {
+                clause.startsWith(">=") -> parseSemverCore(clause.drop(2))?.let { compareCore(app, it) >= 0 } ?: true
+                clause.startsWith("<=") -> parseSemverCore(clause.drop(2))?.let { compareCore(app, it) <= 0 } ?: true
+                clause.startsWith(">") -> parseSemverCore(clause.drop(1))?.let { compareCore(app, it) > 0 } ?: true
+                clause.startsWith("<") -> parseSemverCore(clause.drop(1))?.let { compareCore(app, it) < 0 } ?: true
+                clause.startsWith("^") -> parseSemverCore(clause.drop(1))?.let { min ->
+                    compareCore(app, min) >= 0 && app.first == min.first
+                } ?: true
+                clause.startsWith("~") -> parseSemverCore(clause.drop(1))?.let { min ->
+                    compareCore(app, min) >= 0 && app.first == min.first && app.second == min.second
+                } ?: true
+                clause.startsWith("=") -> parseSemverCore(clause.drop(1))?.let { compareCore(app, it) == 0 } ?: true
+                else -> parseSemverCore(clause)?.let { compareCore(app, it) == 0 } ?: true
+            }
+            if (!ok) return false
+        }
+        return true
+    }
+
+    private fun parseSemverCore(v: String): Triple<Int, Int, Int>? {
+        val clean = v.trim().removePrefix("v").removePrefix("V").substringBefore("-").substringBefore("+")
+        val parts = clean.split(".")
+        if (parts.isEmpty()) return null
+        val major = parts.getOrNull(0)?.toIntOrNull() ?: return null
+        val minor = parts.getOrNull(1)?.toIntOrNull() ?: 0
+        val patch = parts.getOrNull(2)?.toIntOrNull() ?: 0
+        return Triple(major, minor, patch)
+    }
+
+    private fun compareCore(a: Triple<Int, Int, Int>, b: Triple<Int, Int, Int>): Int {
+        if (a.first != b.first) return a.first.compareTo(b.first)
+        if (a.second != b.second) return a.second.compareTo(b.second)
+        return a.third.compareTo(b.third)
+    }
+
+    private fun sha256Hex(text: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(text.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
 
     fun getOrLoadSource(installed: InstalledSeanimeExtension): SeanimeSource {
         return sourceCache.getOrPut(installed.manifest.id) {

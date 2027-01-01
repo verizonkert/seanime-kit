@@ -27,6 +27,24 @@ object SeanimeRepoParser {
         CUSTOM_SOURCE_TYPE
     )
 
+    private data class CachedRepoResponse(
+        val body: String,
+        val eTag: String?,
+        val lastModified: String?
+    )
+
+    private val repoCache = java.util.concurrent.ConcurrentHashMap<String, CachedRepoResponse>()
+
+    const val DEFAULT_MAX_RESPONSE_BYTES: Long = 10L * 1024 * 1024
+    const val DEFAULT_RETRY_COUNT: Int = 2
+
+    /**
+     * Clears the in-memory HTTP `ETag` / `Last-Modified` cache used by repository fetches.
+     */
+    fun clearRepositoryCache() {
+        repoCache.clear()
+    }
+
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -43,10 +61,11 @@ object SeanimeRepoParser {
      */
     suspend fun fetchExtensions(
         repoUrl: String,
-        allowedTypes: Set<String> = SUPPORTED_TYPES
+        allowedTypes: Set<String> = SUPPORTED_TYPES,
+        forceRefresh: Boolean = false
     ): List<SeanimeRemoteExtension> =
         try {
-            fetchExtensionsOrThrow(repoUrl, allowedTypes)
+            fetchExtensionsOrThrow(repoUrl, allowedTypes, forceRefresh)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -60,11 +79,47 @@ object SeanimeRepoParser {
      */
     suspend fun fetchExtensionsOrThrow(
         repoUrl: String,
-        allowedTypes: Set<String> = SUPPORTED_TYPES
+        allowedTypes: Set<String> = SUPPORTED_TYPES,
+        forceRefresh: Boolean = false
     ): List<SeanimeRemoteExtension> = withContext(Dispatchers.IO) {
-        val body = httpGetSuspend(repoUrl)
+        val body = httpGetSuspend(repoUrl, useCache = true, forceRefresh = forceRefresh)
             ?: throw IllegalStateException("Failed to fetch marketplace from $repoUrl")
         parseMarketplace(body, allowedTypes)
+    }
+
+    /**
+     * Fetches and merges extensions across multiple [repoUrls], keeping the highest SemVer
+     * entry when the same extension ID appears in more than one repository.
+     */
+    suspend fun fetchRepositories(
+        repoUrls: List<String>,
+        allowedTypes: Set<String> = SUPPORTED_TYPES,
+        forceRefresh: Boolean = false
+    ): List<SeanimeRemoteExtension> {
+        if (repoUrls.isEmpty()) return emptyList()
+        val byId = linkedMapOf<String, SeanimeRemoteExtension>()
+        var succeeded = 0
+        var lastError: Throwable? = null
+        for (url in repoUrls) {
+            val items = try {
+                fetchExtensionsOrThrow(url, allowedTypes, forceRefresh)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                lastError = t
+                if (repoUrls.size == 1) throw t
+                continue
+            }
+            succeeded++
+            for (item in items) {
+                val existing = byId[item.id]
+                if (existing == null || compareSemVer(item.version, existing.version) > 0) {
+                    byId[item.id] = item
+                }
+            }
+        }
+        if (succeeded == 0 && lastError != null) throw lastError
+        return byId.values.toList()
     }
 
     /**
@@ -223,25 +278,72 @@ object SeanimeRepoParser {
         )
     }
 
-    internal suspend fun httpGetSuspend(url: String): String? =
+    internal suspend fun httpGetSuspend(
+        url: String,
+        useCache: Boolean = false,
+        forceRefresh: Boolean = false,
+        maxRetries: Int = DEFAULT_RETRY_COUNT,
+        maxBytes: Long = DEFAULT_MAX_RESPONSE_BYTES
+    ): String? {
+        var attempt = 0
+        while (true) {
+            try {
+                return executeSingleGetSuspend(url, useCache, forceRefresh, maxBytes)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: java.io.IOException) {
+                if (attempt >= maxRetries) return null
+                attempt++
+                kotlinx.coroutines.delay(150L * attempt)
+            }
+        }
+    }
+
+    private suspend fun executeSingleGetSuspend(
+        url: String,
+        useCache: Boolean,
+        forceRefresh: Boolean,
+        maxBytes: Long
+    ): String? =
         kotlinx.coroutines.suspendCancellableCoroutine { cont ->
-            val req = Request.Builder()
+            val cached = if (useCache && !forceRefresh) repoCache[url] else null
+            val reqBuilder = Request.Builder()
                 .url(url)
                 .header("User-Agent", "seanime-kit/0.1")
                 .header("Accept", "application/json, text/plain, */*")
-                .build()
-            val call = client.newCall(req)
+            if (forceRefresh) {
+                reqBuilder.cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+            } else if (cached != null) {
+                cached.eTag?.let { reqBuilder.header("If-None-Match", it) }
+                cached.lastModified?.let { reqBuilder.header("If-Modified-Since", it) }
+            }
+            val call = client.newCall(reqBuilder.build())
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : okhttp3.Callback {
                 override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
                     if (cont.isActive) {
-                        cont.resumeWith(Result.success(null))
+                        cont.resumeWith(Result.failure(e))
                     }
                 }
 
                 override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
                     response.use { resp ->
-                        val body = if (resp.isSuccessful) runCatching { resp.body?.string() }.getOrNull() else null
+                        if (resp.code == 304 && cached != null) {
+                            if (cont.isActive) cont.resumeWith(Result.success(cached.body))
+                            return
+                        }
+                        if (!resp.isSuccessful) {
+                            if (cont.isActive) cont.resumeWith(Result.success(null))
+                            return
+                        }
+                        val body = runCatching { readBoundedBody(resp.body, maxBytes) }.getOrNull()
+                        if (useCache && body != null) {
+                            val eTag = resp.header("ETag")
+                            val lastModified = resp.header("Last-Modified")
+                            if (eTag != null || lastModified != null) {
+                                repoCache[url] = CachedRepoResponse(body, eTag, lastModified)
+                            }
+                        }
                         if (cont.isActive) {
                             cont.resumeWith(Result.success(body))
                         }
@@ -249,6 +351,26 @@ object SeanimeRepoParser {
                 }
             })
         }
+
+    private fun readBoundedBody(body: okhttp3.ResponseBody?, maxBytes: Long): String? {
+        if (body == null) return null
+        val contentLength = body.contentLength()
+        if (contentLength > maxBytes) {
+            throw IllegalStateException("Response size $contentLength bytes exceeds $maxBytes byte limit")
+        }
+        val source = body.source()
+        val buffer = okio.Buffer()
+        var total = 0L
+        while (true) {
+            val read = source.read(buffer, 8192L)
+            if (read == -1L) break
+            total += read
+            if (total > maxBytes) {
+                throw IllegalStateException("Response size exceeds $maxBytes byte limit")
+            }
+        }
+        return buffer.readUtf8()
+    }
 
     internal fun httpGet(url: String): String? {
         val req = Request.Builder()
