@@ -46,10 +46,10 @@
           "name": "seanime-kit-anilist-0.3.2.jar",
           "url": "seanime-kit-anilist-0.3.2.jar",
           "size": 98557,
-          "sha512": "0f2e9d9cd05459f053d581fa243fe7cfa55929e15c35a0b5e807d3f49cd15100c095c0aab482ff041874d8d841fa5834960d0adccaf28e84e0211f86520801da",
-          "sha256": "1b50858a71646c317432b6cc20b16e4ea790d61b74cdcbaf71ff41e573f9f852",
-          "sha1": "24485b3c13d2ad911de044997d88e6b35afe916b",
-          "md5": "c4ddf2f5f818e83689d2e0b59a260b5a"
+          "sha512": "a47ef786885f611a75f4548c93940a7318ec3901eba4de13345f317167072c074f5283fa152fe4e9a832ebd7fb48ff9bd2ffca52d0d50938b1288b4fa6501aac",
+          "sha256": "8ea1b2d96e1c4a312b3569d1cbb4eaba39f40ef6c3e32fedb29f565cb1eaafc7",
+          "sha1": "ba87a981b57b07c5eb05fa6050a19a54d199e14c",
+          "md5": "fe1d87e40fa01be2e0072948ae33adbd"
         }
       ]
     },
@@ -92,10 +92,10 @@
           "name": "seanime-kit-anilist-0.3.2.jar",
           "url": "seanime-kit-anilist-0.3.2.jar",
           "size": 98557,
-          "sha512": "0f2e9d9cd05459f053d581fa243fe7cfa55929e15c35a0b5e807d3f49cd15100c095c0aab482ff041874d8d841fa5834960d0adccaf28e84e0211f86520801da",
-          "sha256": "1b50858a71646c317432b6cc20b16e4ea790d61b74cdcbaf71ff41e573f9f852",
-          "sha1": "24485b3c13d2ad911de044997d88e6b35afe916b",
-          "md5": "c4ddf2f5f818e83689d2e0b59a260b5a"
+          "sha512": "a47ef786885f611a75f4548c93940a7318ec3901eba4de13345f317167072c074f5283fa152fe4e9a832ebd7fb48ff9bd2ffca52d0d50938b1288b4fa6501aac",
+          "sha256": "8ea1b2d96e1c4a312b3569d1cbb4eaba39f40ef6c3e32fedb29f565cb1eaafc7",
+          "sha1": "ba87a981b57b07c5eb05fa6050a19a54d199e14c",
+          "md5": "fe1d87e40fa01be2e0072948ae33adbd"
         }
       ]
     },
@@ -112,10 +112,10 @@
           "name": "seanime-kit-anilist-0.3.2-sources.jar",
           "url": "seanime-kit-anilist-0.3.2-sources.jar",
           "size": 10681,
-          "sha512": "5891f7cae3fc51174bd67289fc725ea185ca646f1630567a558808bc435a7f31963b3a588789c326e8767663339377decda53d2d67a3cbc5612b9c84dac254d7",
-          "sha256": "c9e89a00f2ec7d7669740ef4a0b821e8b6b05e5a839d958366a190c9c6ea467f",
-          "sha1": "e6b991a6276408163d8d380d33224e2b1fbddc80",
-          "md5": "bfcddbd4b9abb13b99dccc816bcaa932"
+          "sha512": "afc7281f38186098a43fcf06d425131d57671790de645a40557b0cce5976aad64a49533b07a052ff27a4d73b3a072ca0cbc1e73339cb08ccaa5aeff2b345fbb3",
+          "sha256": "112b893324d9100703a1720f00a65e791ddc825d5e62b33f52761b64cdee8d7a",
+          "sha1": "a0390474779381b3ce2f9873467520d5f38105ff",
+          "md5": "eac4ddfe949edf4962835ef38e330cba"
         }
       ]
     },
@@ -132,10 +132,10 @@
           "name": "seanime-kit-anilist-0.3.2-javadoc.jar",
           "url": "seanime-kit-anilist-0.3.2-javadoc.jar",
           "size": 261,
-          "sha512": "628c89144c8fccc0b15e731ef17d01400f7f6fc084cf363e8b9afacda92516ebc587e70815fb23779a1dc4bbe0d818837660b5be9403299468cd67ec6a668172",
-          "sha256": "9d14b3f17a37f5666c9c3e8028d50c90f6907fd6bdb00142b278c1c9c29ab58c",
-          "sha1": "ebbc669326e12c5dd40946a0092f8ed6cb73e37f",
-          "md5": "24d1e0193614280b4524bcefbe604105"
+          "sha512": "79bc060b186c1e41e22f29446aef8d9e33316789ee156ee6f5dd5b1552e0a7ea6279606af90a71e48ebadd0d80b0ab6a322c8a0a8889c6f10a87d35f2b6e0deb",
+          "sha256": "7d9b525266cdefad267fe4377420072d0c0ac36a1e2549548486a2faba649806",
+          "sha1": "f62f1a503964fc743ef5668cc514f0fb24c52745",
+          "md5": "11b17fd71dc50bc8cd2411393704d016"
         }
       ]
     }
