@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "com.github.verizonkert"
-version = "0.3.2"
+version = System.getenv("LIB_VERSION")?.takeIf { it.isNotBlank() } ?: "0.3.2"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_17
