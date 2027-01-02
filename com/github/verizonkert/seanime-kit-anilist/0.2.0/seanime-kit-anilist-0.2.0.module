@@ -1,0 +1,143 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "com.github.verizonkert",
+    "module": "seanime-kit-anilist",
+    "version": "0.2.0",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "8.11.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "apiElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 17,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-api",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "com.github.verizonkert",
+          "module": "seanime-kit",
+          "version": {
+            "requires": "0.2.0"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "seanime-kit-anilist-0.2.0.jar",
+          "url": "seanime-kit-anilist-0.2.0.jar",
+          "size": 98557,
+          "sha512": "dddc7fd5b254972d3bd50facb8b21845e69063e2448026913df8d1a61644ff4162f92e360b8195f70d3d804b0c8d86dfc67b7c5d24b79e03984a0caf2d04b28d",
+          "sha256": "303e10d4b310cedfd89979541a8734bd711828c967fae9422ebbb0eaa43b7c71",
+          "sha1": "3857d4f8574545d67f9ec7ae84fff7c92047d2e0",
+          "md5": "8abf4de5107a2071ba5a239ad8ec0026"
+        }
+      ]
+    },
+    {
+      "name": "runtimeElements",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.jvm.environment": "standard-jvm",
+        "org.gradle.jvm.version": 17,
+        "org.gradle.libraryelements": "jar",
+        "org.gradle.usage": "java-runtime",
+        "org.jetbrains.kotlin.platform.type": "jvm"
+      },
+      "dependencies": [
+        {
+          "group": "org.json",
+          "module": "json",
+          "version": {
+            "requires": "20240303"
+          }
+        },
+        {
+          "group": "com.github.verizonkert",
+          "module": "seanime-kit",
+          "version": {
+            "requires": "0.2.0"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.4.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "seanime-kit-anilist-0.2.0.jar",
+          "url": "seanime-kit-anilist-0.2.0.jar",
+          "size": 98557,
+          "sha512": "dddc7fd5b254972d3bd50facb8b21845e69063e2448026913df8d1a61644ff4162f92e360b8195f70d3d804b0c8d86dfc67b7c5d24b79e03984a0caf2d04b28d",
+          "sha256": "303e10d4b310cedfd89979541a8734bd711828c967fae9422ebbb0eaa43b7c71",
+          "sha1": "3857d4f8574545d67f9ec7ae84fff7c92047d2e0",
+          "md5": "8abf4de5107a2071ba5a239ad8ec0026"
+        }
+      ]
+    },
+    {
+      "name": "sourcesElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "seanime-kit-anilist-0.2.0-sources.jar",
+          "url": "seanime-kit-anilist-0.2.0-sources.jar",
+          "size": 10681,
+          "sha512": "0d03675bde6c9759d2616aaeb612266b009e8e33c741543bf3837719ba584dae18213e099aba9145190f797f623a4c5dab39a05814af5488fd31e93549fc23c0",
+          "sha256": "28156d00dadee539d84e9bcbefb375e9e751b39824210f0c70def9065b12ee62",
+          "sha1": "537acd62131e8a7dcca51862d9fe638f485f42b2",
+          "md5": "d5fa059c7b74a9f197088897f57a9c6a"
+        }
+      ]
+    },
+    {
+      "name": "javadocElements",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "javadoc",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "seanime-kit-anilist-0.2.0-javadoc.jar",
+          "url": "seanime-kit-anilist-0.2.0-javadoc.jar",
+          "size": 261,
+          "sha512": "6fb8d759b9faf53cb0ebf54491a16e0071bc92964107c2ed3f173f4580185b079b2c27aea9833625efc24700ccd564a47a1a41ad46dd2c1065d11edf8bf5bbaf",
+          "sha256": "aa65c7266d151d1802d83d629167019201d3e014f4ed513833214d66450db1d1",
+          "sha1": "2de7c70a5da636f246037344d3ae0103898c1e7b",
+          "md5": "03b636eb7d15346a09543c969f257631"
+        }
+      ]
+    }
+  ]
+}

@@ -53,10 +53,10 @@
           "name": "seanime-kit-0.3.2.jar",
           "url": "seanime-kit-0.3.2.jar",
           "size": 629041,
-          "sha512": "79a5b900de1867d9fefd2b99f222d969c0630bf4a125b11af9e5c1c0ee3eb10f852447366278468e2e4052c9fa02765b5ce44ec9d776f6b78c7b502b2431c71d",
-          "sha256": "7d9f20572c517bd1305b975c18b67fd57e7b98404dbf1eecca1ac84f3f1db87d",
-          "sha1": "d083b5b2db0f7862e024837dec094661f7d7253d",
-          "md5": "b0fcc3845d5ac2c86a6769964cd466ac"
+          "sha512": "0915981529743e0e32650e51d4cfdd8ffe39a553fed90da022026fa8a6ae07239a34f1fc050caab3ddb185caf992853c42851ad46b4bdbed8f7a863ed4ee1c10",
+          "sha256": "140e5291d3864a64bfcce9f085e5b73d0fd898917398d09c88df68eed01fff1e",
+          "sha1": "aa6b2ec652a4896cfc11116b56958ac98683efd7",
+          "md5": "0aab224f3ef3fcd18547415d7417dd6d"
         }
       ]
     },
@@ -127,10 +127,10 @@
           "name": "seanime-kit-0.3.2.jar",
           "url": "seanime-kit-0.3.2.jar",
           "size": 629041,
-          "sha512": "79a5b900de1867d9fefd2b99f222d969c0630bf4a125b11af9e5c1c0ee3eb10f852447366278468e2e4052c9fa02765b5ce44ec9d776f6b78c7b502b2431c71d",
-          "sha256": "7d9f20572c517bd1305b975c18b67fd57e7b98404dbf1eecca1ac84f3f1db87d",
-          "sha1": "d083b5b2db0f7862e024837dec094661f7d7253d",
-          "md5": "b0fcc3845d5ac2c86a6769964cd466ac"
+          "sha512": "0915981529743e0e32650e51d4cfdd8ffe39a553fed90da022026fa8a6ae07239a34f1fc050caab3ddb185caf992853c42851ad46b4bdbed8f7a863ed4ee1c10",
+          "sha256": "140e5291d3864a64bfcce9f085e5b73d0fd898917398d09c88df68eed01fff1e",
+          "sha1": "aa6b2ec652a4896cfc11116b56958ac98683efd7",
+          "md5": "0aab224f3ef3fcd18547415d7417dd6d"
         }
       ]
     },
@@ -147,10 +147,10 @@
           "name": "seanime-kit-0.3.2-sources.jar",
           "url": "seanime-kit-0.3.2-sources.jar",
           "size": 50880,
-          "sha512": "69e0d5f0755e5e251a24bca6be7ef13d3e65f29c2b6a9993fa4e835114b7434b73dbdb04efa04f121e34db1f89363633dd1ca73225fd71edb2cbb95415922919",
-          "sha256": "ceb187eed6d7cddecc8f1eb14471a14ab4e519fc7b83b3c2137c67a4ee40f765",
-          "sha1": "5af4ee4f9bc1d4aa79fca84aa069748979c843ef",
-          "md5": "e23b61530412b842c2006ba60441bfc6"
+          "sha512": "9d03b374617ce261bc6fc484c73afeecb95b773fbc2aecae79894199e74c4839c814b8405df2d2584f0a3efc600ae9d80f849f57ccb6a54491c3c2b0c0e72214",
+          "sha256": "3f50c640f38f74a5d870abf8afb4c152c3c7a54aeb28dbe50d0a18a75bb2926d",
+          "sha1": "ce761f6b967e75c472cda7b3e4dbecfdbc5959fd",
+          "md5": "0e3879973ad91d301ae4e814ae7f8bfe"
         }
       ]
     },
@@ -167,10 +167,10 @@
           "name": "seanime-kit-0.3.2-javadoc.jar",
           "url": "seanime-kit-0.3.2-javadoc.jar",
           "size": 261,
-          "sha512": "0b92327021be5c9e36757d0787137919f08deb8c8fffa8a8c19af8af42b20874d4346bebed2ae5dd7f1247f959df5fdecd36fa28f416b3009f57cdfe8920a2ce",
-          "sha256": "02346a755c08c4779d58e237d146e20229e11226043bd52e9d8783fabe4e3d16",
-          "sha1": "2fce736ef49a431322363fed43c5cd3512f1c994",
-          "md5": "8bc077e720b5a97ea8254a886c7b5733"
+          "sha512": "ba586c116b5b8d428402b570cf5d28393da614156e1fb55382064aef0c8b1bb1cd3af87950cf78b06ab17f3b0e05cd6b6635135d8ab5829f5e34c5ba936550f8",
+          "sha256": "0cb31ee32c22094e88585b93f297c742c0676fadcd0c2b6f2856e2c0a523a392",
+          "sha1": "61419dd27123ac2195c81a29b010d934ac10c816",
+          "md5": "b6e9a52de61389309e8a946573b98009"
         }
       ]
     }

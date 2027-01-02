@@ -52,11 +52,11 @@
         {
           "name": "seanime-kit-0.2.0.jar",
           "url": "seanime-kit-0.2.0.jar",
-          "size": 534825,
-          "sha512": "b75e92e07b7ed404c5eacaa5414f44db22ef362d6c4ad7f4a6e43f5aa00070c3495a3bad7e7fd6c87705d7fdf4f3f054c031ad5ea7d92ebf4a62cef0e2bd1356",
-          "sha256": "f804de630b8280ca881ffbf141714656eabe1698046fa5decd8403fb8f87e400",
-          "sha1": "459a18e4c2629c4d5d2867a1843f9e6265248763",
-          "md5": "e6ef1e39fbd663e6539f7c33a7413052"
+          "size": 538148,
+          "sha512": "8581818b209ec80880908f92223c6058609d219c180633843da441025435257ffbfdff5aa04ad52c53006acba5320386f71ef042e28d60cd0c4643f5e19b9c71",
+          "sha256": "41f0a8bbd64eda051faca9bdd101be9c0a7af60aa28c96af623088cb15bf013d",
+          "sha1": "0c9a67009142e603860bb62f039f33d619c5558f",
+          "md5": "649619436e7ebe9a46317c7f7b144004"
         }
       ]
     },
@@ -126,11 +126,11 @@
         {
           "name": "seanime-kit-0.2.0.jar",
           "url": "seanime-kit-0.2.0.jar",
-          "size": 534825,
-          "sha512": "b75e92e07b7ed404c5eacaa5414f44db22ef362d6c4ad7f4a6e43f5aa00070c3495a3bad7e7fd6c87705d7fdf4f3f054c031ad5ea7d92ebf4a62cef0e2bd1356",
-          "sha256": "f804de630b8280ca881ffbf141714656eabe1698046fa5decd8403fb8f87e400",
-          "sha1": "459a18e4c2629c4d5d2867a1843f9e6265248763",
-          "md5": "e6ef1e39fbd663e6539f7c33a7413052"
+          "size": 538148,
+          "sha512": "8581818b209ec80880908f92223c6058609d219c180633843da441025435257ffbfdff5aa04ad52c53006acba5320386f71ef042e28d60cd0c4643f5e19b9c71",
+          "sha256": "41f0a8bbd64eda051faca9bdd101be9c0a7af60aa28c96af623088cb15bf013d",
+          "sha1": "0c9a67009142e603860bb62f039f33d619c5558f",
+          "md5": "649619436e7ebe9a46317c7f7b144004"
         }
       ]
     },
@@ -146,11 +146,11 @@
         {
           "name": "seanime-kit-0.2.0-sources.jar",
           "url": "seanime-kit-0.2.0-sources.jar",
-          "size": 39389,
-          "sha512": "a3dd097cda1032aac6ebcf846750a05b56c8ee58cf2d74089ec2ce5f0b7fca6e2c6fa31116f2e802d20a12e70655244072c391c0569a13d6a7a02a7b9a21331a",
-          "sha256": "7e896242ca49e4b38f4c69ae70077deeaebc0b17e8720c7db0e96c3f10b8189d",
-          "sha1": "70f816c1f860d39dd0a0313d6f1ed5f82d8dd1bc",
-          "md5": "cf6ed6b88e41f821da059bf34057a251"
+          "size": 39693,
+          "sha512": "588d8cc618d8bc7d29f2804e657cca55dde5344bf3300d835629d87c1a13bab5f262d6fc925fe89e39e252c7260fc14fd46267eeae524ce55026df7ff8e0eb3c",
+          "sha256": "5c5ec99f88865dec3d35beded962ba07654fad5b0cf27e990be925a96949daba",
+          "sha1": "102191b47ccfc7eb9d812fa1138d2f5bb2e2bcf7",
+          "md5": "2db64aa5d9132b4cdff76615cc7fd4fd"
         }
       ]
     },
